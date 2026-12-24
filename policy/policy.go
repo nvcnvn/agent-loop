@@ -187,6 +187,14 @@ func (b *BudgetManager) CommitTool(run core.RunID, name string, took time.Durati
 	u.cost += max(cost, 0)
 }
 
+// RestoreTool counts what a tool used in earlier executions of the run.
+func (b *BudgetManager) RestoreTool(run core.RunID, name string, calls int, took time.Duration, cost int64) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	u := b.toolUse(run, name)
+	u.calls, u.time, u.cost = u.calls+calls, u.time+took, u.cost+cost
+}
+
 func (b *BudgetManager) toolUse(run core.RunID, name string) *toolUse {
 	if b.tools[run] == nil {
 		b.tools[run] = map[string]*toolUse{}

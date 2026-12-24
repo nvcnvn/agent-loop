@@ -3,11 +3,11 @@ package pg
 import (
 	"context"
 	"fmt"
-	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/nvcnvn/agent-loop/core"
+	"github.com/nvcnvn/agent-loop/store"
 )
 
 // allocSequence atomically reserves the next sequence value for a scope.
@@ -23,84 +23,37 @@ func allocSequence(ctx context.Context, tx pgx.Tx, scope, scopeID string) (int64
 }
 
 func (s *Store) Append(ctx context.Context, events []core.Event) ([]core.Event, error) {
-	if len(events) == 0 {
-		return nil, nil
-	}
-	out := make([]core.Event, 0, len(events))
+	return s.Commit(ctx, store.Change{Events: events})
+}
 
-	tx, err := s.pool.BeginTx(ctx, pgx.TxOptions{})
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback(ctx)
-	var sessions []string
-	for _, ev := range events {
-		if !slices.Contains(sessions, string(ev.SessionID)) {
-			sessions = append(sessions, string(ev.SessionID))
+func (s *Store) insertEvent(ctx context.Context, tx pgx.Tx, ev core.Event) (core.Event, error) {
+	ev.ID, ev.RecordedAt = core.EventID(uuidOrNew(string(ev.ID))), time.Now().UTC()
+	ev.OccurredAt, ev.CorrelationID = orNow(ev.OccurredAt), uuidOrNew(ev.CorrelationID)
+	var err error
+	if ev.RunID != "" {
+		if ev.Sequence, err = allocSequence(ctx, tx, "run", string(ev.RunID)); err != nil {
+			return ev, mapErr(err)
 		}
 	}
-	if err := lockSessions(ctx, tx, sessions); err != nil {
-		return nil, err
-	}
-
-	for _, ev := range events {
-		ev.ID = core.EventID(uuidOrNew(string(ev.ID)))
-		now := time.Now().UTC()
-		if ev.OccurredAt.IsZero() {
-			ev.OccurredAt = now
-		}
-		ev.RecordedAt = now
-		if ev.CorrelationID == "" {
-			ev.CorrelationID = core.NewID()
-		}
-		if ev.RunID != "" {
-			seq, err := allocSequence(ctx, tx, "run", string(ev.RunID))
-			if err != nil {
-				return nil, mapErr(err)
-			}
-			ev.Sequence = seq
-		}
-		if ev.SessionID != "" {
-			seq, err := allocSequence(ctx, tx, "session", string(ev.SessionID))
-			if err != nil {
-				return nil, mapErr(err)
-			}
-			ev.SessionSequence = seq
-		}
-
-		_, err := tx.Exec(ctx, `
-			INSERT INTO run_events (event_id, tenant_id, session_id, run_id, sequence, session_sequence,
-			                        event_type, visibility, actor_id, task_id, step_id, parent_event_id,
-			                        correlation_id, causation_id, payload, hidden_payload,
-			                        occurred_at, recorded_at)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)`,
-			string(ev.ID), string(ev.TenantID), string(ev.SessionID), nullableUUID(string(ev.RunID)),
-			ev.Sequence, ev.SessionSequence, ev.Type, string(ev.Visibility),
-			nullableUUID(string(ev.ActorID)), nullableUUID(string(ev.TaskID)), nullableUUID(string(ev.StepID)),
-			nullableUUID(string(ev.ParentEventID)), ev.CorrelationID, nullable(ev.CausationID),
-			s.Sealer.json("run_events.payload", encJSON(ev.Payload)), nullableJSON(s.Sealer.json("run_events.hidden_payload", ev.HiddenPayload)),
-			ev.OccurredAt, ev.RecordedAt,
-		)
-		if err != nil {
-			return nil, mapErr(err)
-		}
-		out = append(out, ev)
-	}
-	var runs []string
-	for _, ev := range out {
-		if ev.RunID != "" && !slices.Contains(runs, string(ev.RunID)) {
-			runs = append(runs, string(ev.RunID))
+	if ev.SessionID != "" {
+		if ev.SessionSequence, err = allocSequence(ctx, tx, "session", string(ev.SessionID)); err != nil {
+			return ev, mapErr(err)
 		}
 	}
-	if len(runs) > 0 {
-		if _, err := tx.Exec(ctx, `SELECT pg_notify('`+eventsChannel+`', r) FROM unnest($1::text[]) r`, runs); err != nil {
-			return nil, mapErr(err)
-		}
-	}
-	if err := tx.Commit(ctx); err != nil {
-		return nil, mapErr(err)
-	}
-	return out, nil
+	_, err = tx.Exec(ctx, `
+		INSERT INTO run_events (event_id, tenant_id, session_id, run_id, sequence, session_sequence,
+		                        event_type, visibility, actor_id, task_id, step_id, parent_event_id,
+		                        correlation_id, causation_id, payload, hidden_payload,
+		                        occurred_at, recorded_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)`,
+		string(ev.ID), string(ev.TenantID), string(ev.SessionID), nullableUUID(string(ev.RunID)),
+		ev.Sequence, ev.SessionSequence, ev.Type, string(ev.Visibility),
+		nullableUUID(string(ev.ActorID)), nullableUUID(string(ev.TaskID)), nullableUUID(string(ev.StepID)),
+		nullableUUID(string(ev.ParentEventID)), ev.CorrelationID, nullable(ev.CausationID),
+		s.Sealer.json("run_events.payload", encJSON(ev.Payload)), nullableJSON(s.Sealer.json("run_events.hidden_payload", ev.HiddenPayload)),
+		ev.OccurredAt, ev.RecordedAt,
+	)
+	return ev, mapErr(err)
 }
 
 func (s *Store) ListRunEvents(ctx context.Context, tenant core.TenantID, run core.RunID, afterSeq int64, limit int) ([]core.Event, error) {

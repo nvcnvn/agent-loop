@@ -96,14 +96,14 @@ func TestRecoverResumesInterruptedRun(t *testing.T) {
 	if got := writer.Calls()[0].Messages; got[len(got)-1].Content != "write from the plan" {
 		t.Fatalf("writer prompt=%q", got[len(got)-1].Content)
 	}
-	// The interrupted writer attempt stays counted, so the rerun makes it 3 sub-agents.
-	if res.Usage.ModelCalls != 2 || res.Usage.PromptTokens < 7 || res.Usage.SubAgents != 3 {
+	// The interrupted writer task goes on as the same one, so the run still has 2 sub-agents.
+	if res.Usage.ModelCalls != 2 || res.Usage.PromptTokens < 7 || res.Usage.SubAgents != 2 {
 		t.Fatalf("usage not carried over: %+v", res.Usage)
 	}
 	tasks, _ := s.ListRunTasks(ctx, core.DefaultTenant, runID)
 	for _, task := range tasks {
-		if task.ID == interrupted && task.Status != core.TaskFailed {
-			t.Fatalf("interrupted task status=%s want failed", task.Status)
+		if task.ID == interrupted && task.Status != core.TaskCompleted {
+			t.Fatalf("interrupted task status=%s want completed", task.Status)
 		}
 	}
 	if err := orch.Resume(ctx, core.DefaultTenant, runID, core.DefaultPrincipal); !errors.Is(err, core.ErrConflict) {
@@ -135,7 +135,7 @@ func TestResumeParallelStageAndPendingApproval(t *testing.T) {
 		// Interrupted mid-stage: all three reserved, a finished, b running, c never started.
 		runID, err := s.CreateRun(ctx, store.Run{
 			TenantID: core.DefaultTenant, SessionID: sid, Status: core.RunAwaitingApproval,
-			Limits: core.Limits{MaxSubAgents: 4}.Defaults(), Usage: core.Usage{SubAgents: 3},
+			Limits: core.Limits{MaxSubAgents: 3}.Defaults(), Usage: core.Usage{SubAgents: 3},
 			Workflow: wfRaw,
 		})
 		if err != nil {
@@ -169,10 +169,10 @@ func TestResumeParallelStageAndPendingApproval(t *testing.T) {
 		if err != nil || res.Outputs["fan"] != "a=A\nb=B\nc=C" {
 			t.Fatalf("result=%+v err=%v", res, err)
 		}
-		// a and b ran before; b and c run now. MaxSubAgents 4 is enough only if
-		// c's earlier reservation is not counted twice.
-		if res.Usage.SubAgents != 4 {
-			t.Fatalf("sub-agents=%d want 4", res.Usage.SubAgents)
+		// a finished before, b goes on and c starts now. MaxSubAgents 3 is enough
+		// only if c's earlier reservation is not counted twice.
+		if res.Usage.SubAgents != 3 {
+			t.Fatalf("sub-agents=%d want 3", res.Usage.SubAgents)
 		}
 	}
 	for _, id := range approvalIDs {

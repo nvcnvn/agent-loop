@@ -35,6 +35,9 @@ type Compaction struct {
 	TaskMaxTokens int64 `json:"task_max_tokens,omitempty"`
 }
 
+// compactionPurpose marks the model calls that write a summary, which are not turns of the task they belong to.
+const compactionPurpose = "compaction"
+
 // snapshotRole marks the session message that holds a history summary.
 const snapshotRole = "snapshot"
 
@@ -150,7 +153,7 @@ func (o *Orchestrator) compact(ctx context.Context, in StartRunInput, runID core
 		msgs = append(msgs, model.Message{Role: model.RoleSystem, Content: agent.Instructions})
 	}
 	msgs = append(msgs, model.Message{Role: model.RoleUser, Content: b.String()})
-	resp, err := o.modelCall(ctx, runID, in, "", agent, model.ChatRequest{Messages: msgs})
+	resp, err := o.modelCall(ctx, in.scope(runID, ""), agent, compactionPurpose, model.ChatRequest{Messages: msgs})
 	if err != nil {
 		return prev, err
 	}
@@ -163,25 +166,18 @@ func (o *Orchestrator) compact(ctx context.Context, in StartRunInput, runID core
 	if next.Summary == "" {
 		return prev, fmt.Errorf("agent %s wrote an empty summary", agent.Name)
 	}
-	if err := o.Store.AddMessage(ctx, store.MessageProjection{
-		SessionID:  in.SessionID,
-		RunID:      runID,
-		Role:       snapshotRole,
-		Visibility: core.VisibilityInternal,
-		Content:    string(mustJSON(next)),
+	taken := in.scope(runID, "").event(core.EvSnapshot, core.VisibilityInternal,
+		map[string]any{"agent": agent.Name, "summarized": len(older), "covers": next.Messages, "through": next.Through})
+	taken.ActorID, taken.HiddenPayload = core.AgentPrincipal(agent.Name), mustJSON(map[string]any{"summary": next.Summary})
+	if err := o.commit(ctx, store.Change{
+		RunID:  runID,
+		Events: []core.Event{taken},
+		Messages: []store.MessageProjection{{
+			SessionID: in.SessionID, RunID: runID, Role: snapshotRole, Visibility: core.VisibilityInternal, Content: string(mustJSON(next)),
+		}},
 	}); err != nil {
 		return prev, err
 	}
-	o.emit(ctx, core.Event{
-		TenantID:      in.TenantID,
-		SessionID:     in.SessionID,
-		RunID:         runID,
-		Type:          core.EvSnapshot,
-		Visibility:    core.VisibilityInternal,
-		ActorID:       core.AgentPrincipal(agent.Name),
-		Payload:       mustJSON(map[string]any{"agent": agent.Name, "summarized": len(older), "covers": next.Messages, "through": next.Through}),
-		HiddenPayload: mustJSON(map[string]any{"summary": next.Summary}),
-	})
 	return next, nil
 }
 
@@ -222,7 +218,7 @@ func (o *Orchestrator) compactTask(ctx context.Context, in StartRunInput, runID 
 		msgs = append(msgs, model.Message{Role: model.RoleSystem, Content: agent.Instructions})
 	}
 	msgs = append(msgs, model.Message{Role: model.RoleUser, Content: b.String()})
-	resp, err := o.modelCall(ctx, runID, in, taskID, agent, model.ChatRequest{Messages: msgs})
+	resp, err := o.modelCall(ctx, in.scope(runID, taskID), agent, compactionPurpose, model.ChatRequest{Messages: msgs})
 	if err != nil {
 		return nil, err
 	}
@@ -230,17 +226,12 @@ func (o *Orchestrator) compactTask(ctx context.Context, in StartRunInput, runID 
 	if summary == "" {
 		return nil, fmt.Errorf("agent %s wrote an empty task summary", agent.Name)
 	}
-	o.emit(ctx, core.Event{
-		TenantID:      in.TenantID,
-		SessionID:     in.SessionID,
-		RunID:         runID,
-		TaskID:        taskID,
-		Type:          core.EvSnapshot,
-		Visibility:    core.VisibilityInternal,
-		ActorID:       core.AgentPrincipal(agent.Name),
-		Payload:       mustJSON(map[string]any{"scope": "task", "agent": agent.Name, "summarized": cut - base}),
-		HiddenPayload: mustJSON(map[string]any{"summary": summary}),
-	})
+	taken := in.scope(runID, taskID).event(core.EvSnapshot, core.VisibilityInternal,
+		map[string]any{"scope": "task", "agent": agent.Name, "summarized": cut - base})
+	taken.ActorID, taken.HiddenPayload = core.AgentPrincipal(agent.Name), mustJSON(map[string]any{"summary": summary})
+	if err := o.emit(ctx, taken); err != nil {
+		return nil, err
+	}
 	out := slices.Clone(messages[:base])
 	out = append(out, model.Message{Role: model.RoleUser, Content: "Summary of your work on this task so far:\n" + summary})
 	return append(out, messages[cut:]...), nil

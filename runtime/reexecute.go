@@ -82,9 +82,10 @@ func (o *Orchestrator) ReExecute(ctx context.Context, tenant core.TenantID, runI
 // recordedOutputs collects the run's model exchanges and tool results.
 func recordedOutputs(events []core.Event) (*model.Replayer, *toolReplay, error) {
 	requests := map[core.StepID]model.ChatRequest{}
-	toolInputs := map[core.StepID]string{}
+	inputs := map[core.StepID]string{}
+	results := map[core.StepID]toolResult{}
+	var steps []core.StepID // in the order they got a result
 	var exchanges []model.Exchange
-	tools := &toolReplay{results: map[string][]toolResult{}}
 	for _, ev := range events {
 		switch ev.Type {
 		case core.EvModelStarted:
@@ -111,31 +112,27 @@ func recordedOutputs(events []core.Event) (*model.Replayer, *toolReplay, error) 
 			if err := json.Unmarshal(ev.Payload, &p); err != nil {
 				return nil, nil, fmt.Errorf("tool call %s: %w", ev.StepID, err)
 			}
-			toolInputs[ev.StepID] = toolKey(p.Tool, p.Input)
+			inputs[ev.StepID] = toolKey(p.Tool, p.Input)
 		case core.EvToolCompleted:
-			var p struct {
-				Output    json.RawMessage `json:"output"`
-				Error     string          `json:"error"`
-				Fatal     string          `json:"fatal"`
-				CostUnits int64           `json:"cost_units"`
-			}
-			if err := json.Unmarshal(ev.Payload, &p); err != nil {
+			r, err := parseToolResult(ev.Payload)
+			if err != nil {
 				return nil, nil, fmt.Errorf("tool call %s: %w", ev.StepID, err)
 			}
-			if key, ok := toolInputs[ev.StepID]; ok {
-				tools.results[key] = append(tools.results[key], toolResult{output: p.Output, err: p.Error, fatal: p.Fatal, cost: p.CostUnits})
+			// A call that was cut off and ran again has a second result, which is the one the model saw.
+			if _, again := results[ev.StepID]; !again {
+				steps = append(steps, ev.StepID)
 			}
+			results[ev.StepID] = r
+		}
+	}
+	tools := &toolReplay{results: map[string][]toolResult{}}
+	for _, step := range steps {
+		if key, ok := inputs[step]; ok {
+			tools.results[key] = append(tools.results[key], results[step])
 		}
 	}
 	replayer, err := model.NewReplayer(exchanges)
 	return replayer, tools, err
-}
-
-type toolResult struct {
-	output json.RawMessage
-	err    string
-	fatal  string // the code of an error that failed the task
-	cost   int64
 }
 
 // toolReplay answers tool calls with recorded results, in recorded order per
@@ -172,7 +169,7 @@ func (t *toolReplay) Execute(_ context.Context, c tool.Call) (tool.Result, error
 	case r.err != "":
 		return tool.Result{}, errors.New(r.err)
 	}
-	return tool.Result{Output: r.output, CostUnits: r.cost}, nil
+	return tool.Result{Output: json.RawMessage(r.output), CostUnits: r.cost}, nil
 }
 
 // replayOrchestrator is a copy of o whose agents and tools answer from records.

@@ -110,12 +110,31 @@ by default host/pid) and holds each run it executes by a lease of `Orchestrator.
 renewed every third of it and measured by the store's clock. Creating a run leases it to its
 creator in the same write, and resuming one claims it; a run another process holds answers resume
 with 409. A process stops executing a run when another process took it or when it could not renew
-the lease for a whole lease period, and before writing a run's final status it checks it still
-holds the lease; the writes before that are not fenced. Every process recovers at startup, and then
+the lease for a whole lease period. Every claim has a token, checked in the transaction of each
+write, so a process that lost the run stores nothing more. Every process recovers at startup, and then
 every lease period, the unfinished runs whose lease has passed (paused runs excepted), so a dead
 process's runs are taken over within two lease periods. A graceful shutdown releases the leases of
 the runs it checkpoints so another process takes them at its next recovery, and a process
-restarted with the same `Owner` takes its own back at once.
+restarted with the same `Owner` takes its own back at once. A run that began running 5 times in
+a row and each time its process stopped before a model reply or tool result was stored fails; waiting
+in the queue or for a person does not count.
+
+Steps: what belongs together is stored in one transaction: a run's status and its event, a task and
+its message and events, a tool's result and its artifacts, each with the usage so far. If a write
+fails, the process stops the run there and stores nothing more, not even a final status, and `Wait`
+returns the store's error; the run is recovered once its lease passes.
+
+Resume: a run goes on after its last stored step, with the agents it started with.
+- A completed stage keeps its outputs, whichever of its agents failed, and a completed task its answer.
+- An unfinished or failed task keeps its ID and its conversation, and a stored model reply is not
+  asked for again. A task that had failed gets its `max_tool_loops` and its stage's
+  `max_attempts` again.
+- A tool call that had not started runs now. One that started and has no stored result runs again,
+  without a new approval and with its first idempotency key, if its tool is idempotent, conditionally
+  idempotent or without side effects; otherwise the model is told that the call was interrupted and
+  may or may not have taken effect. A tool with an unknown idempotency hint and a side effect counts
+  as not repeatable.
+- The run keeps its usage, and gets `max_runtime` again. Its open approvals are canceled and asked again.
 
 ### 2. SSE Event Contract
 
@@ -330,8 +349,8 @@ A tenant's agents run on the server's provider and, unless they name one, its mo
 without a provider (`Orchestrator.Provider`) refuses them (400). A stored definition that no longer
 decodes is skipped with a warning. Each tenant agent has its own `per_agent` concurrency bound, and
 an agent is offered `delegate` only for the children that exist. A run resolves
-its agents when it starts and again when it resumes, so a resumed or re-executed run uses the
-definitions current then. The file's `tool_policy` (§8) applies to every agent. There are no model
+its agents when it starts and keeps those definitions when it resumes; re-execution uses the
+current ones. The file's `tool_policy` (§8) applies to every agent. There are no model
 profiles, per-agent tool or memory policies, per-agent default limits, or per-agent visibility
 rules.
 
@@ -437,7 +456,8 @@ Usage reports prompt, completion and cached tokens. The OpenAI adapter prices th
 A run stores what replaying it needs: its workflow, input, limits and input images; each model
 call's full request (messages, tools, schema, parameters) in `model_call_started.hidden_payload.request`
 and response in `model_call_completed.hidden_payload.response`; each tool call's input
-(`tool_call_scheduled`) and output or error (`tool_call_completed`); and the event order.
+(`tool_call_scheduled`) and result (`tool_call_completed`: `output` when it is JSON, also `output_text`
+when encoding it would change it, or `error`); each stage's outputs (`stage_completed`); and the event order.
 
 Two kinds of replay use them:
 - **Strict replay** (`runtime.Replay`) rebuilds the run's terminal state from its events and checks
@@ -573,8 +593,8 @@ Decide v1 deployment mode explicitly:
   step and the tool's name as `producer`; an empty kind is `file` and an empty name the tool's
   name. Each gets an `artifact_created` event (visibility `participant`, with `artifact_id`,
   `name`, `kind`, `mime_type`, `size` and `producer`), and `tool_call_completed` lists their IDs
-  in `artifacts`. If one cannot be stored, the call goes back to the model as an error, and those
-  stored before it remain. Resume reads back only the run's own input images, never an
+  in `artifacts`. They are stored together with the call's result; if one is above the size limit, the
+  call goes back to the model as an error and none is stored. Resume reads back only the run's own input images, never an
   artifact a tool produced, whatever its kind.
 - `artifact.save` (in `tool.RegisterBuiltins`) takes `{"name", "content", "kind", "mime_type"}`
   and saves the content, `text/plain` by default.
@@ -634,10 +654,16 @@ task carries the same code as `fatal` on `tool_call_completed`.
 1. Create a session, post a human message, start a run, receive ordered SSE events, and finish successfully.
 2. Start a run with an idempotency key twice and verify only one run is created.
 3. Cancel a running run and verify in-flight model/tool calls receive cancellation.
-4. Resume a run after process restart: completed agent tasks are reused, the interrupted task runs
-   again, its usage carries over, and its open approvals are canceled.
+4. Stop a process after any of a run's writes, or lose any one write: the next process finishes the run
+   with every stage, task, model reply and tool call done once (`TestRunSurvivesDeathAtEveryStep`,
+   `TestPg_ResumeAndReExecuteKeepToolOutput`), a call of unknown outcome is not repeated
+   (`TestCutOffCallWithUnknownOutcomeIsNotRepeated`), the agents are the ones the run started with
+   (`TestResumedRunKeepsTheAgentsItStartedWith`), a stage that ended with failed agents stays ended
+   (`TestResumeDoesNotRepeatAPartlyFailedStage`), and a run that keeps stopping its processes fails
+   (`TestRunThatKeepsKillingItsProcessFails`), but not the runs queued behind it
+   (`TestRunsBehindOneThatKillsItsProcessesAreNotBlamed`).
 5. Resume a failed or timed-out run: it goes back to `queued`, completed tasks are reused and the
-   failed task runs again. Succeeded and canceled runs cannot be resumed.
+   failed task goes on. Succeeded and canceled runs cannot be resumed.
 6. Agents see the session's earlier human messages (always as user turns) and earlier runs' answers
    (as assistant turns) between their instructions and the stage prompt.
 7. Post a message that starts a run with it as input (`TestPostMessageStartsARun`).
@@ -763,7 +789,8 @@ task carries the same code as `fatal` on `tool_call_completed`.
    hands its runs over, a process that cannot renew stops, a finished run's lease is free when
    `Wait` returns, and a run canceled while unheld ends with its tasks and approvals closed
    (`TestRunsLeasedAcrossProcesses`, `TestLeaseReleasedBeforeWaitReturns`,
-   `TestLocalCancelIsRecorded`, `TestRecoverCancelsRequestedRunCleanly`, `storetest.Leases`).
+   `TestLocalCancelIsRecorded`, `TestRecoverCancelsRequestedRunCleanly`, `storetest.Leases`,
+   `storetest.Commits`).
 7. Survive injected failures: a model connection dropped before replying, or a reply cut off
    before its first delta over HTTP/1.1 or HTTP/2, is retried (`TestModelNetworkLossIsRetried`,
    `TestHTTP2StreamResetMidwayIsUnexpectedEOF`); a reply cut off later fails the call, since its

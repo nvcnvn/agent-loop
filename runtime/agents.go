@@ -40,6 +40,52 @@ func (o *Orchestrator) agentsFor(ctx context.Context, tenant core.TenantID) (map
 	return out, nil
 }
 
+// agentsToStore is the JSON of the agents the workflow of in can reach, by name.
+func agentsToStore(in StartRunInput) json.RawMessage {
+	reached := map[string]Agent{}
+	var reach func(name string)
+	reach = func(name string) {
+		a, ok := in.agents[name]
+		if _, seen := reached[name]; !ok || seen {
+			return
+		}
+		reached[name] = a
+		for _, child := range a.Children {
+			reach(child)
+		}
+	}
+	for _, stage := range in.Workflow.Stages {
+		for _, step := range stage.Agents {
+			reach(step.Name)
+		}
+	}
+	return mustJSON(reached)
+}
+
+// storedAgents returns the agents a run started with, on the providers they
+// have now, or the tenant's current ones for a run stored without them.
+func (o *Orchestrator) storedAgents(ctx context.Context, run store.Run) (map[string]Agent, error) {
+	if len(run.Agents) == 0 {
+		return o.agentsFor(ctx, run.TenantID)
+	}
+	var agents map[string]Agent
+	if err := json.Unmarshal(run.Agents, &agents); err != nil {
+		return nil, fmt.Errorf("stored agents: %w", err)
+	}
+	for name, a := range agents {
+		if configured, ok := o.Agents[name]; ok {
+			a.Provider = configured.Provider
+		} else {
+			a.Provider, a.tenant = o.Provider, run.TenantID
+		}
+		if a.Provider == nil {
+			return nil, fmt.Errorf("agent %s: this process has no provider to run it", name)
+		}
+		agents[name] = a
+	}
+	return agents, nil
+}
+
 // ListAgents lists the agents a tenant's runs may use, by name.
 func (o *Orchestrator) ListAgents(ctx context.Context, tenant core.TenantID) ([]AgentInfo, error) {
 	out := make([]AgentInfo, 0, len(o.Agents))

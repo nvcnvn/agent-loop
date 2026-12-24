@@ -242,13 +242,25 @@ import (
     "github.com/nvcnvn/agent-loop/core"
 )
 
-type Tx interface {
-    Commit(ctx context.Context) error
-    Rollback(ctx context.Context) error
+// Change is one step of a run, stored whole or not at all. Token is the writer's claim of the run;
+// a change made with a claim that was lost stores nothing and gives ErrClaimLost. Token 0 is for
+// writers that do not execute the run. Tasks are created, or updated in status, output and error.
+type Change struct {
+    TenantID  core.TenantID
+    RunID     core.RunID
+    Token     int64
+    Create    *Run
+    Run       RunUpdate // status with its reason, usage, output; Release gives the claim up
+    Tasks     []Task
+    Messages  []MessageProjection
+    Approvals []Approval
+    Artifacts []Artifact
+    Events    []core.Event
 }
 
-type UnitOfWork interface {
-    WithinTx(ctx context.Context, fn func(ctx context.Context, tx Tx) error) error
+// Committer returns the events with their sequences. storetest.Commits is the conformance check.
+type Committer interface {
+    Commit(ctx context.Context, c Change) ([]core.Event, error)
 }
 
 // EventStore allocates per-run and per-session sequences atomically. Subscribe delivers a run's
@@ -276,22 +288,20 @@ type SessionStore interface {
 }
 
 type RunStore interface {
-    CreateRun(ctx context.Context, run Run) (core.RunID, error)
+    CreateRun(ctx context.Context, run Run) (core.RunID, error) // with an owner, that is claim FirstToken
     GetRun(ctx context.Context, tenantID core.TenantID, runID core.RunID) (Run, error)
-    UpdateRunStatus(ctx context.Context, transition RunTransition) error
     ListUnfinishedRuns(ctx context.Context) ([]Run, error)
     // ClaimRun makes owner the run's executor for lease (store clock) unless another owner's lease
-    // has not passed (core.ErrConflict); RenewLeases extends owner's leases and reports, for each
-    // run still held, whether its cancellation was requested; RequestCancel asks the owner to.
-    ClaimRun(ctx context.Context, tenantID core.TenantID, id core.RunID, owner string, lease time.Duration) error
-    RenewLeases(ctx context.Context, owner string, runs []core.RunID, lease time.Duration) (map[core.RunID]bool, error)
-    ReleaseRun(ctx context.Context, id core.RunID, owner string) error
+    // has not passed (core.ErrConflict). The claim says how many claims in a row before it ended
+    // without a release or a stored model or tool result. RenewClaim extends the lease, or gives
+    // ErrClaimLost, and reports whether cancellation was requested; RequestCancel asks for it.
+    ClaimRun(ctx context.Context, tenantID core.TenantID, id core.RunID, owner string, lease time.Duration) (Claim, error)
+    RenewClaim(ctx context.Context, id core.RunID, token int64, lease time.Duration) (cancelRequested bool, err error)
     RequestCancel(ctx context.Context, tenantID core.TenantID, id core.RunID) error
 }
 
 type TaskStore interface {
     CreateTask(ctx context.Context, task TaskRecord) (core.TaskID, error)
-    UpdateTask(ctx context.Context, task TaskRecord) error
     ListRunTasks(ctx context.Context, tenantID core.TenantID, runID core.RunID) ([]TaskRecord, error)
 }
 
@@ -615,7 +625,8 @@ type Engine interface {
 
 // ToolPolicy.Timeouts caps each call of the named tools (the lowest timeout applies);
 // ToolPolicy.Budgets limits each named tool per run; BudgetManager.ReserveTool counts a call
-// against them (ReleaseTool gives back one that never ran), ToolTimeLeft gives a call its time and
+// against them (ReleaseTool gives back one that never ran, RestoreTool counts what earlier executions
+// of a resumed run used), ToolTimeLeft gives a call its time and
 // CommitTool records what its attempts took and cost.
 type ToolBudget struct {
     MaxCalls     int

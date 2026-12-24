@@ -1,9 +1,11 @@
 package runtime
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"maps"
 	"time"
@@ -14,24 +16,44 @@ import (
 
 	"github.com/nvcnvn/agent-loop/core"
 	"github.com/nvcnvn/agent-loop/model"
+	"github.com/nvcnvn/agent-loop/store"
 )
 
-func (o *Orchestrator) systemEvent(ctx context.Context, in StartRunInput, runID core.RunID, taskID core.TaskID, payload map[string]any) {
-	o.emit(ctx, core.Event{
-		TenantID:   in.TenantID,
-		SessionID:  in.SessionID,
-		RunID:      runID,
-		TaskID:     taskID,
-		Type:       core.EvSystem,
-		Visibility: core.VisibilityInternal,
-		Payload:    mustJSON(payload),
-	})
+// scope is the place in a run that events belong to.
+type scope struct {
+	tenant  core.TenantID
+	session core.SessionID
+	run     core.RunID
+	task    core.TaskID
+	step    core.StepID
+}
+
+func (in StartRunInput) scope(run core.RunID, task core.TaskID) scope {
+	return scope{tenant: in.TenantID, session: in.SessionID, run: run, task: task}
+}
+
+func (s scope) at(step core.StepID) scope {
+	s.step = step
+	return s
+}
+
+// event returns an event of the scope with payload as JSON.
+func (s scope) event(typ string, vis core.Visibility, payload map[string]any) core.Event {
+	return core.Event{
+		TenantID: s.tenant, SessionID: s.session, RunID: s.run, TaskID: s.task, StepID: s.step,
+		Type: typ, Visibility: vis, Payload: mustJSON(payload),
+	}
+}
+
+func (o *Orchestrator) systemEvent(ctx context.Context, at scope, payload map[string]any) {
+	o.emit(ctx, at.event(core.EvSystem, core.VisibilityInternal, payload))
 }
 
 var (
 	errModelCall    = errors.New("model")
 	errLoopDetected = errors.New("loop detected")
 	errPaused       = errors.New("run paused")
+	errStore        = errors.New("store")
 )
 
 // errorCode classifies err for error_recorded events.
@@ -58,17 +80,9 @@ func errorCode(err error) string {
 	}
 }
 
-// recordError emits an error_recorded event for err with fields.
-func (o *Orchestrator) recordError(ctx context.Context, in StartRunInput, runID core.RunID, taskID core.TaskID, vis core.Visibility, err error, fields map[string]any) {
-	o.emit(context.WithoutCancel(ctx), core.Event{
-		TenantID:   in.TenantID,
-		SessionID:  in.SessionID,
-		RunID:      runID,
-		TaskID:     taskID,
-		Type:       core.EvError,
-		Visibility: vis,
-		Payload:    mustJSON(withFields(fields, map[string]any{"code": errorCode(err), "message": err.Error()})),
-	})
+// errorEvent is the error_recorded event for err with fields.
+func errorEvent(at scope, vis core.Visibility, err error, fields map[string]any) core.Event {
+	return at.event(core.EvError, vis, withFields(fields, map[string]any{"code": errorCode(err), "message": err.Error()}))
 }
 
 func (o *Orchestrator) logErr(ctx context.Context, op string, err error, attrs ...any) {
@@ -83,32 +97,71 @@ func withFields(base, extra map[string]any) map[string]any {
 	return out
 }
 
-func (o *Orchestrator) transitionRun(ctx context.Context, runID core.RunID, tenant core.TenantID, status core.RunStatus, reason string) {
-	r, err := o.Store.GetRun(ctx, tenant, runID)
-	if err != nil {
-		o.logErr(ctx, "read run", err, "run_id", runID)
-		return
-	}
-	o.logErr(ctx, "update run status", o.Store.UpdateRunStatus(ctx, tenant, runID, status, reason), "run_id", runID)
-	o.emit(ctx, core.Event{
-		TenantID:   tenant,
-		SessionID:  r.SessionID,
-		RunID:      runID,
-		Type:       core.EvRunStateChanged,
-		Visibility: core.VisibilityPublic,
-		Payload:    mustJSON(map[string]any{"status": status, "reason": reason}),
-	})
+// stateEvent is the run_state_changed event for status.
+func stateEvent(at scope, status core.RunStatus, reason string) core.Event {
+	return at.event(core.EvRunStateChanged, core.VisibilityPublic, map[string]any{"status": status, "reason": reason})
 }
 
-// emit appends ev, linking it to the task_spawned event of its task as parent
-// and to the previous event of its step as cause.
-func (o *Orchestrator) emit(ctx context.Context, ev core.Event) {
-	ev.ID = core.EventID(core.NewID())
+// state returns the run's state while this process executes it, or nil.
+func (o *Orchestrator) state(run core.RunID) *runState {
 	o.mu.Lock()
-	st := o.runs[ev.RunID]
-	o.mu.Unlock()
-	if st != nil {
-		st.activity.Lock()
+	defer o.mu.Unlock()
+	return o.runs[run]
+}
+
+// emit commits events alone; see commit.
+func (o *Orchestrator) emit(ctx context.Context, events ...core.Event) error {
+	return o.commit(ctx, store.Change{Events: events, RunID: events[0].RunID})
+}
+
+// commit stores c as one step of the run it belongs to, together with the
+// usage so far. It ignores ctx's end, so what finished while the run was being
+// stopped is kept. A failed write stops the run with nothing stored after it,
+// and a later recovery continues from the last stored step; callers need the
+// error only when what they do next relies on the write.
+func (o *Orchestrator) commit(ctx context.Context, c store.Change) error {
+	st := o.state(c.RunID)
+	if st == nil {
+		return fmt.Errorf("run %s is not executing here: %w", c.RunID, core.ErrConflict)
+	}
+	st.link(c.Events)
+	return o.write(ctx, st, c)
+}
+
+func (o *Orchestrator) write(ctx context.Context, st *runState, c store.Change) error {
+	st.writing.Lock()
+	defer st.writing.Unlock()
+	if st.failed != nil {
+		return st.failed
+	}
+	usage := o.Budget.Snapshot(c.RunID)
+	if c.Run.Usage == nil && usage != st.usage {
+		c.Run.Usage = &usage
+	}
+	c.TenantID, c.Token = st.tenant, st.token
+	for i := range c.Events {
+		completeEvent(&c.Events[i])
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), max(o.Lease, time.Second))
+	defer cancel()
+	if _, err := o.Store.Commit(ctx, c); err != nil {
+		st.failed = fmt.Errorf("%w: %w", errStore, err)
+		o.logErr(ctx, "store a step of the run", err, "run_id", c.RunID)
+		st.cancel(st.failed)
+		return st.failed
+	}
+	st.usage = usage
+	return nil
+}
+
+// link gives events their IDs, the task_spawned event of their task as
+// parent, the previous event of their step as cause and the task's actor.
+func (st *runState) link(events []core.Event) {
+	st.activity.Lock()
+	defer st.activity.Unlock()
+	for i := range events {
+		ev := &events[i]
+		ev.ID = core.EventID(core.NewID())
 		st.lastAt, st.lastEvent = time.Now(), ev.Type
 		if ev.Type == core.EvTaskSpawned {
 			st.taskSpawned[ev.TaskID] = ev.ID
@@ -125,15 +178,21 @@ func (o *Orchestrator) emit(ctx context.Context, ev core.Event) {
 				delete(st.lastInStep, ev.StepID)
 			}
 		}
-		st.activity.Unlock()
 	}
-	o.appendEvent(ctx, ev)
+}
+
+// completeEvent makes ev the system principal's unless it names an actor; the
+// events of a run share its ID as correlation ID.
+func completeEvent(ev *core.Event) {
+	ev.ActorID = cmp.Or(ev.ActorID, core.SystemPrincipal)
+	if ev.OccurredAt.IsZero() {
+		ev.OccurredAt = time.Now().UTC()
+	}
+	ev.CorrelationID = cmp.Or(ev.CorrelationID, string(ev.RunID))
 }
 
 func (o *Orchestrator) spawnedEvent(runID core.RunID, task core.TaskID) core.EventID {
-	o.mu.Lock()
-	st := o.runs[runID]
-	o.mu.Unlock()
+	st := o.state(runID)
 	if st == nil || task == "" {
 		return ""
 	}
@@ -142,32 +201,23 @@ func (o *Orchestrator) spawnedEvent(runID core.RunID, task core.TaskID) core.Eve
 	return st.taskSpawned[task]
 }
 
+// restoreSpawned links the coming events of a task that an earlier execution spawned.
+func (o *Orchestrator) restoreSpawned(runID core.RunID, task core.TaskID, spawned core.EventID) {
+	if st := o.state(runID); st != nil && spawned != "" {
+		st.activity.Lock()
+		st.taskSpawned[task] = spawned
+		st.activity.Unlock()
+	}
+}
+
 func (o *Orchestrator) setTaskActor(runID core.RunID, task core.TaskID, actor core.PrincipalID) {
-	o.mu.Lock()
-	st := o.runs[runID]
-	o.mu.Unlock()
+	st := o.state(runID)
 	if st == nil {
 		return
 	}
 	st.activity.Lock()
 	st.taskActor[task] = actor
 	st.activity.Unlock()
-}
-
-// appendEvent stores ev, by default as the system principal's; the events of
-// a run share its ID as correlation ID.
-func (o *Orchestrator) appendEvent(ctx context.Context, ev core.Event) {
-	if ev.ActorID == "" {
-		ev.ActorID = core.SystemPrincipal
-	}
-	if ev.OccurredAt.IsZero() {
-		ev.OccurredAt = time.Now().UTC()
-	}
-	if ev.CorrelationID == "" && ev.RunID != "" {
-		ev.CorrelationID = string(ev.RunID)
-	}
-	_, err := o.Store.Append(ctx, []core.Event{ev})
-	o.logErr(ctx, "append event", err, "run_id", ev.RunID, "type", ev.Type)
 }
 
 // watchIdle emits an idle_wait diagnostic, without counting it as activity,
@@ -191,14 +241,9 @@ func (o *Orchestrator) watchIdle(ctx context.Context, stop <-chan struct{}, log 
 			continue
 		}
 		log.WarnContext(ctx, "run idle", "idle_for", idle, "last_event", last)
-		o.appendEvent(ctx, core.Event{
-			TenantID:   in.TenantID,
-			SessionID:  in.SessionID,
-			RunID:      runID,
-			Type:       core.EvSystem,
-			Visibility: core.VisibilityInternal,
-			Payload:    mustJSON(map[string]any{"event": "idle_wait", "idle_for": idle.String(), "last_event": last}),
-		})
+		idleEvent := in.scope(runID, "").event(core.EvSystem, core.VisibilityInternal,
+			map[string]any{"event": "idle_wait", "idle_for": idle.String(), "last_event": last})
+		_ = o.write(ctx, st, store.Change{RunID: runID, Events: []core.Event{idleEvent}})
 		timer.Reset(o.IdleWarnAfter)
 	}
 }
@@ -218,6 +263,14 @@ func (o *Orchestrator) endSpan(span trace.Span, err error) {
 		span.SetStatus(codes.Error, msg)
 	}
 	span.End()
+}
+
+// jsonOrText returns raw as JSON, or as a string when it is not JSON.
+func jsonOrText(raw []byte) any {
+	if json.Valid(raw) {
+		return json.RawMessage(raw)
+	}
+	return string(raw)
 }
 
 func mustJSON(v any) json.RawMessage {

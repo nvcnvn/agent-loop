@@ -104,7 +104,7 @@ func TestReExecuteRefusesUnfinishedOrUnrecordedRuns(t *testing.T) {
 	if _, err := orch.ReExecute(ctx, core.DefaultTenant, runID, core.SystemPrincipal); !errors.Is(err, core.ErrConflict) {
 		t.Fatalf("running: err=%v", err)
 	}
-	if err := s.UpdateRunStatus(ctx, core.DefaultTenant, runID, core.RunSucceeded, ""); err != nil {
+	if _, err := s.Commit(ctx, store.Change{TenantID: core.DefaultTenant, RunID: runID, Run: store.RunUpdate{Status: core.RunSucceeded}}); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := s.Append(ctx, []core.Event{{TenantID: core.DefaultTenant, SessionID: sid, RunID: runID, Type: core.EvModelStarted, Payload: json.RawMessage(`{}`)}}); err != nil {

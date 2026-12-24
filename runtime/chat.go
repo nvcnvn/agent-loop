@@ -43,7 +43,7 @@ func (o *Orchestrator) askHuman(in StartRunInput, runID core.RunID, taskID core.
 			return tool.Result{}, errors.New(`ask_human takes {"question": "..."}`)
 		}
 		subject := map[string]any{"gate": inputGate, "question": req.Question}
-		approval, err := o.awaitApproval(ctx, in.TenantID, in.SessionID, runID, taskID, call.StepID, "an agent asks a question", subject, mustJSON(subject))
+		approval, err := o.awaitApproval(ctx, in.scope(runID, taskID).at(call.StepID), "an agent asks a question", subject, mustJSON(subject))
 		if err != nil {
 			return tool.Result{}, err
 		}
@@ -94,23 +94,18 @@ func (o *Orchestrator) PostMessage(ctx context.Context, tenant core.TenantID, se
 			return PostedMessage{RunID: existing, Replayed: true}, nil
 		}
 	}
-	out, err := o.Store.Append(ctx, []core.Event{{
-		TenantID:   tenant,
-		SessionID:  session,
-		Type:       core.EvHumanMessage,
-		Visibility: core.VisibilityParticipant,
-		ActorID:    by,
-		Payload:    mustJSON(map[string]any{"role": role, "content": content}),
-	}})
+	message := scope{tenant: tenant, session: session}.event(core.EvHumanMessage, core.VisibilityParticipant, map[string]any{"role": role, "content": content})
+	message.ID, message.ActorID = core.EventID(core.NewID()), by
+	out, err := o.Store.Commit(ctx, store.Change{
+		Events: []core.Event{message},
+		Messages: []store.MessageProjection{{
+			SessionID: session, EventID: message.ID, Role: role, Visibility: core.VisibilityParticipant, Content: content,
+		}},
+	})
 	if err != nil {
 		return PostedMessage{}, err
 	}
 	posted := PostedMessage{Event: out[0]}
-	if err := o.Store.AddMessage(ctx, store.MessageProjection{
-		SessionID: session, EventID: posted.Event.ID, Role: role, Visibility: core.VisibilityParticipant, Content: content,
-	}); err != nil {
-		return posted, err
-	}
 	if run != nil {
 		posted.RunID, err = o.createRun(ctx, *run)
 		return posted, err

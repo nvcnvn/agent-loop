@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/nvcnvn/agent-loop/core"
 	"github.com/nvcnvn/agent-loop/store"
 )
@@ -156,17 +157,16 @@ func (s *Store) RemoveParticipant(ctx context.Context, tenant core.TenantID, ses
 }
 
 func (s *Store) AddMessage(ctx context.Context, m store.MessageProjection) error {
-	if m.ID == "" {
-		m.ID = core.NewID()
-	}
-	if m.CreatedAt.IsZero() {
-		m.CreatedAt = time.Now().UTC()
-	}
-	_, err := s.pool.Exec(ctx, `
+	_, err := s.Commit(ctx, store.Change{Messages: []store.MessageProjection{m}})
+	return err
+}
+
+func (s *Store) insertMessage(ctx context.Context, tx pgx.Tx, m store.MessageProjection) error {
+	_, err := tx.Exec(ctx, `
 		INSERT INTO messages (message_id, session_id, run_id, event_id, role, visibility, content, created_at)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
-		m.ID, string(m.SessionID), nullableUUID(string(m.RunID)), nullableUUID(string(m.EventID)),
-		m.Role, string(m.Visibility), s.Sealer.text("messages.content", m.Content), m.CreatedAt,
+		uuidOrNew(m.ID), string(m.SessionID), nullableUUID(string(m.RunID)), nullableUUID(string(m.EventID)),
+		m.Role, string(m.Visibility), s.Sealer.text("messages.content", cleanText(m.Content)), orNow(m.CreatedAt),
 	)
 	return mapErr(err)
 }

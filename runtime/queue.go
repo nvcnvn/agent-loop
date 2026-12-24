@@ -36,12 +36,8 @@ func (o *Orchestrator) release() {
 	o.admitted.Done()
 }
 
-// errShutdown is the cancellation cause of runs that Shutdown checkpoints,
-// and errLeaseLost of runs another process took over.
-var (
-	errShutdown  = errors.New("orchestrator shutting down")
-	errLeaseLost = errors.New("run lease taken by another process")
-)
+// errShutdown is the cancellation cause of runs that Shutdown stops.
+var errShutdown = errors.New("orchestrator shutting down")
 
 // Shutdown stops admitting runs and waits for admitted ones to finish. When
 // ctx ends first, it stops the remaining runs without recording a terminal
@@ -70,6 +66,7 @@ func (o *Orchestrator) Shutdown(ctx context.Context) error {
 // queueAndExecute waits for the run's tenant, workflow and global slots, then
 // executes the run.
 func (o *Orchestrator) queueAndExecute(ctx context.Context, runID core.RunID, in StartRunInput, st *runState) {
+	defer close(st.done) // last, so a run Wait has seen the end of holds no slot
 	defer o.release()
 	stopLease := o.keepLease(runID, st)
 	o.queued.Add(1)

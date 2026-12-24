@@ -1,6 +1,7 @@
 package runtime
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"crypto/sha256"
@@ -8,7 +9,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"sort"
 	"sync"
 	"time"
 
@@ -32,173 +32,184 @@ type allowedTool struct {
 	budgets          []policy.ToolBudget
 }
 
-func (o *Orchestrator) runToolCalls(ctx context.Context, tenant core.TenantID, session core.SessionID, runID core.RunID, taskID core.TaskID, calls []model.ToolCall, allowed map[string]allowedTool, builtins map[string]tool.Executor, maxParallel int) ([]model.Message, error) {
-	type toolOut struct {
-		idx int
-		msg model.Message
-		err error
-	}
-	type plannedTool struct {
-		idx              int
-		tc               model.ToolCall
-		call             tool.Call
-		exec             tool.Executor
-		slot             string
-		requiresApproval bool
-		approvalReason   string
-		runParallel      bool
-		refused          error
-		budgets          []policy.ToolBudget
-	}
+// plannedTool is a tool call of a model reply and how it will be answered.
+type plannedTool struct {
+	tc               model.ToolCall
+	call             tool.Call
+	exec             tool.Executor
+	slot             string
+	requiresApproval bool
+	approvalReason   string
+	runParallel      bool
+	budgets          []policy.ToolBudget
+	answer           *model.Message // stored by an earlier execution
+	refused          error
+}
 
-	if err := o.Budget.ReserveToolCalls(runID, len(calls)); err != nil {
+// runToolCalls answers the tool calls of one model reply, in their order.
+// With earlier, an earlier execution scheduled them: results it stored are
+// used, a call it had started runs again only if that is safe, and the others run now.
+func (o *Orchestrator) runToolCalls(ctx context.Context, at scope, calls []model.ToolCall, earlier []*callProgress, allowed map[string]allowedTool, builtins map[string]tool.Executor, maxParallel int) ([]model.Message, error) {
+	plans, err := o.planToolCalls(ctx, at, calls, earlier, allowed, builtins)
+	if err != nil {
 		return nil, err
 	}
-	reserved := core.Usage{ToolCalls: int64(len(calls))}
-	plans := make([]plannedTool, 0, len(calls))
-	preflightOK := false
-	defer func() {
-		if !preflightOK {
-			o.Budget.Release(runID, reserved)
-		}
-	}()
-
-	for i, tc := range calls {
-		if stalled, count := o.LoopDet.Observe(runID, tc.Name, hashInput(tc.Input)); stalled {
-			err := fmt.Errorf("%w on tool %s after %d identical calls", errLoopDetected, tc.Name, count)
-			key := policy.ToolKey(tc.Name, hashInput(tc.Input))
-			if err := o.onLoop(ctx, tenant, session, runID, taskID, key, map[string]any{"kind": "repeated_tool_call", "tool": tc.Name, "count": count}, err); err != nil {
-				return nil, err
-			}
-		}
-		stepID := core.StepID(core.NewID())
-		callRec := tool.Call{
-			TenantID:       tenant,
-			RunID:          runID,
-			TaskID:         taskID,
-			StepID:         stepID,
-			Tool:           core.ToolDefinition{Name: tc.Name},
-			Input:          tc.Input,
-			IdempotencyKey: string(stepID),
-			Secrets:        o.toolSecrets(),
-		}
-		if exec, ok := builtins[tc.Name]; ok {
-			callRec.Tool = core.ToolDefinition{ID: core.ToolID(tc.Name), Name: tc.Name}
-			plans = append(plans, plannedTool{idx: i, tc: tc, call: callRec, exec: exec, runParallel: tc.Name == delegateTool})
-			continue
-		}
-		allowedTool, ok := allowed[tc.Name]
-		if !ok {
-			plans = append(plans, plannedTool{idx: i, tc: tc, call: callRec, refused: fmt.Errorf("%w: tool %s is not available to this agent", core.ErrPolicyDenied, tc.Name)})
-			continue
-		}
-		if err := allowedTool.reg.CheckInput(tc.Name, tc.Input); err != nil {
-			callRec.Tool = allowedTool.def
-			plans = append(plans, plannedTool{idx: i, tc: tc, call: callRec, refused: fmt.Errorf("invalid input for tool %s: %w", tc.Name, err)})
-			continue
-		}
-		def := allowedTool.def
-		callRec.Tool = def
-		if err := o.Budget.ReserveTool(runID, def.Name, allowedTool.budgets...); err != nil {
-			plans = append(plans, plannedTool{idx: i, tc: tc, call: callRec, refused: err})
-			continue
-		}
-		plans = append(plans, plannedTool{
-			budgets:          allowedTool.budgets,
-			idx:              i,
-			tc:               tc,
-			call:             callRec,
-			exec:             allowedTool.exec,
-			slot:             allowedTool.slot,
-			requiresApproval: allowedTool.requiresApproval,
-			approvalReason:   allowedTool.approvalReason,
-			runParallel:      def.Concurrency == core.ConcurrencyParallelRead || def.Concurrency == core.ConcurrencyParallelIsolatedWrite,
-		})
-	}
-	preflightOK = true
-	o.persistUsage(ctx, tenant, runID)
-
-	results := make(chan toolOut, len(calls))
-	group := make(chan struct{}, max(maxParallel, 1))
 	gctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	var wg sync.WaitGroup
-
-	for _, plan := range plans {
-		o.emit(ctx, core.Event{
-			TenantID:   tenant,
-			SessionID:  session,
-			RunID:      runID,
-			TaskID:     taskID,
-			StepID:     plan.call.StepID,
-			Type:       core.EvToolScheduled,
-			Visibility: core.VisibilityInternal,
-			Payload:    mustJSON(map[string]any{"tool": plan.call.Tool.Name, "input": json.RawMessage(plan.tc.Input)}),
-		})
-	}
-
 	for i := range plans {
-		if plans[i].requiresApproval {
-			call := plans[i].call
-			request := mustJSON(map[string]any{"tool": call.Tool.Name, "input": json.RawMessage(call.Input)})
-			approval, err := o.awaitApproval(gctx, tenant, session, runID, taskID, call.StepID, plans[i].approvalReason, map[string]any{"tool": call.Tool.Name}, request)
-			status := approval.Status
-			if err != nil {
-				return nil, err
-			}
-			if status != "approved" {
-				plans[i].refused = fmt.Errorf("call to tool %s was not approved (%s)", plans[i].call.Tool.Name, status)
-				o.Budget.ReleaseTool(runID, plans[i].call.Tool.Name)
-			}
-		}
-	}
-
-	for _, plan := range plans {
-		if plan.refused != nil {
-			results <- toolOut{idx: plan.idx, msg: o.toolFailed(ctx, tenant, session, runID, taskID, plan.call, plan.tc, plan.refused, false)}
+		p := &plans[i]
+		if !p.requiresApproval {
 			continue
 		}
-		if plan.runParallel {
+		request := mustJSON(map[string]any{"tool": p.call.Tool.Name, "input": jsonOrText(p.call.Input)})
+		approval, err := o.awaitApproval(gctx, at.at(p.call.StepID), p.approvalReason, map[string]any{"tool": p.call.Tool.Name}, request)
+		if err != nil {
+			return nil, err
+		}
+		if approval.Status != "approved" {
+			p.refused = fmt.Errorf("call to tool %s was not approved (%s)", p.call.Tool.Name, approval.Status)
+			o.Budget.ReleaseTool(at.run, p.call.Tool.Name)
+		}
+	}
+
+	out := make([]model.Message, len(plans))
+	errs := make([]error, len(plans))
+	group := make(chan struct{}, max(maxParallel, 1))
+	var wg sync.WaitGroup
+	for i, p := range plans {
+		switch {
+		case p.answer != nil:
+			out[i] = *p.answer
+		case p.refused != nil:
+			out[i], errs[i] = o.toolFailed(ctx, at, p.call, p.tc, p.refused, false)
+		case p.runParallel:
 			select {
 			case group <- struct{}{}:
 			case <-gctx.Done():
-				results <- toolOut{idx: plan.idx, err: gctx.Err()}
+				errs[i] = gctx.Err()
 				continue
 			}
-			wg.Add(1)
-			go func(plan plannedTool) {
-				defer wg.Done()
+			wg.Go(func() {
 				defer func() { <-group }()
-				msg, err := o.invokeTool(gctx, plan.exec, plan.slot, plan.call, plan.tc, plan.budgets, tenant, session, runID, taskID)
-				results <- toolOut{idx: plan.idx, msg: msg, err: err}
-			}(plan)
-		} else {
+				out[i], errs[i] = o.invokeTool(gctx, at, p)
+			})
+		default:
 			wg.Wait()
-			msg, err := o.invokeTool(gctx, plan.exec, plan.slot, plan.call, plan.tc, plan.budgets, tenant, session, runID, taskID)
-			results <- toolOut{idx: plan.idx, msg: msg, err: err}
+			out[i], errs[i] = o.invokeTool(gctx, at, p)
 		}
 	}
 	wg.Wait()
-	close(results)
-
-	collected := make([]toolOut, 0, len(calls))
-	for r := range results {
-		collected = append(collected, r)
-	}
-	sort.Slice(collected, func(i, j int) bool { return collected[i].idx < collected[j].idx })
-
-	out := make([]model.Message, 0, len(collected))
-	for _, r := range collected {
-		if r.err != nil {
-			return nil, r.err
+	for _, err := range errs {
+		if err != nil {
+			return nil, err
 		}
-		out = append(out, r.msg)
 	}
 	return out, nil
 }
 
+// planToolCalls decides how each call is answered and stores the calls as scheduled, unless earlier has them.
+func (o *Orchestrator) planToolCalls(ctx context.Context, at scope, calls []model.ToolCall, earlier []*callProgress, allowed map[string]allowedTool, builtins map[string]tool.Executor) ([]plannedTool, error) {
+	if len(earlier) == len(calls) {
+		plans := make([]plannedTool, len(calls))
+		for i, tc := range calls {
+			c := earlier[i]
+			if c.done {
+				plans[i].answer = &model.Message{Role: model.RoleTool, Name: tc.Name, ToolCallID: tc.ID, Content: c.content}
+				continue
+			}
+			plans[i] = o.planToolCall(at.at(c.step), tc, !c.started.IsZero(), allowed, builtins)
+		}
+		return plans, nil
+	}
+
+	if err := o.Budget.ReserveToolCalls(at.run, len(calls)); err != nil {
+		return nil, err
+	}
+	for _, tc := range calls {
+		stalled, count := o.LoopDet.Observe(at.run, tc.Name, hashInput(tc.Input))
+		if !stalled {
+			continue
+		}
+		err := fmt.Errorf("%w on tool %s after %d identical calls", errLoopDetected, tc.Name, count)
+		key := policy.ToolKey(tc.Name, hashInput(tc.Input))
+		if err := o.onLoop(ctx, at, key, map[string]any{"kind": "repeated_tool_call", "tool": tc.Name, "count": count}, err); err != nil {
+			o.Budget.Release(at.run, core.Usage{ToolCalls: int64(len(calls))})
+			return nil, err
+		}
+	}
+	plans := make([]plannedTool, len(calls))
+	scheduled := make([]core.Event, len(calls))
+	for i, tc := range calls {
+		step := at.at(core.StepID(core.NewID()))
+		plans[i] = o.planToolCall(step, tc, false, allowed, builtins)
+		scheduled[i] = step.event(core.EvToolScheduled, core.VisibilityInternal, map[string]any{"tool": tc.Name, "input": jsonOrText(tc.Input)})
+	}
+	return plans, o.emit(ctx, scheduled...)
+}
+
+// planToolCall decides how one call is answered; started means an earlier
+// execution had begun it, with its approval, and stored no result.
+func (o *Orchestrator) planToolCall(at scope, tc model.ToolCall, started bool, allowed map[string]allowedTool, builtins map[string]tool.Executor) plannedTool {
+	p := plannedTool{tc: tc, call: tool.Call{
+		TenantID:       at.tenant,
+		RunID:          at.run,
+		TaskID:         at.task,
+		StepID:         at.step,
+		Tool:           core.ToolDefinition{Name: tc.Name},
+		Input:          tc.Input,
+		IdempotencyKey: string(at.step),
+		Secrets:        o.toolSecrets(),
+	}}
+	if exec, ok := builtins[tc.Name]; ok {
+		p.call.Tool, p.exec, p.runParallel = core.ToolDefinition{ID: core.ToolID(tc.Name), Name: tc.Name}, exec, tc.Name == delegateTool
+		return p
+	}
+	t, ok := allowed[tc.Name]
+	if ok {
+		p.call.Tool = t.def
+	}
+	if started && !(ok && repeatable(t.def)) {
+		p.refused = errCutOff
+		return p
+	}
+	if !ok {
+		p.refused = fmt.Errorf("%w: tool %s is not available to this agent", core.ErrPolicyDenied, tc.Name)
+		return p
+	}
+	if err := t.reg.CheckInput(tc.Name, tc.Input); err != nil {
+		p.refused = fmt.Errorf("invalid input for tool %s: %w", tc.Name, err)
+		return p
+	}
+	if !started {
+		if err := o.Budget.ReserveTool(at.run, t.def.Name, t.budgets...); err != nil {
+			p.refused = err
+			return p
+		}
+		p.requiresApproval, p.approvalReason = t.requiresApproval, t.approvalReason
+	}
+	p.exec, p.slot, p.budgets = t.exec, t.slot, t.budgets
+	p.runParallel = t.def.Concurrency == core.ConcurrencyParallelRead || t.def.Concurrency == core.ConcurrencyParallelIsolatedWrite
+	return p
+}
+
+// toolCallRetried names the system event of a retry, which counts as a tool call.
+const toolCallRetried = "tool_call_retried"
+
+// errCutOff tells the model about a call that may or may not have happened.
+var errCutOff = errors.New("interrupted: the process running this call stopped before its result was stored, " +
+	"so it may or may not have taken effect; check its effect before calling it again")
+
+// repeatable reports whether a call that may already have run may run again
+// with its idempotency key.
+func repeatable(def core.ToolDefinition) bool {
+	return def.Idempotency == core.IdemIdempotent || def.Idempotency == core.IdemConditionalIdempotent ||
+		def.SideEffect == core.SideNone || def.SideEffect == core.SideReadExternal
+}
+
 // invokeTool runs a tool call, retrying it as ToolRetry allows, within its time budgets.
-func (o *Orchestrator) invokeTool(ctx context.Context, exec tool.Executor, slot string, call tool.Call, tc model.ToolCall, budgets []policy.ToolBudget, tenant core.TenantID, session core.SessionID, runID core.RunID, taskID core.TaskID) (_ model.Message, err error) {
+func (o *Orchestrator) invokeTool(ctx context.Context, at scope, p plannedTool) (_ model.Message, err error) {
+	call, tc := p.call, p.tc
+	at = at.at(call.StepID)
 	ctx, span := o.startSpan(ctx, "execute_tool "+call.Tool.Name,
 		attribute.String("gen_ai.operation.name", "execute_tool"),
 		attribute.String("gen_ai.tool.name", call.Tool.Name),
@@ -206,76 +217,75 @@ func (o *Orchestrator) invokeTool(ctx context.Context, exec tool.Executor, slot 
 	defer func() { o.endSpan(span, err) }()
 	// Built-ins take no slot: a delegating task holding one its descendants
 	// wait for would deadlock, and a question would block other runs' questions.
-	if slot != "" {
+	if p.slot != "" {
 		limit := o.Concurrency.PerTool
 		if call.Tool.Concurrency == core.ConcurrencyExclusive {
 			limit = 1
 		}
-		releaseTool, err := o.sems.Acquire(ctx, slot, limit)
+		releaseTool, err := o.sems.Acquire(ctx, p.slot, limit)
 		if err != nil {
 			return model.Message{}, fmt.Errorf("tool %s: %w", call.Tool.Name, err)
 		}
 		defer releaseTool()
 	}
-	o.emit(ctx, core.Event{
-		TenantID:   tenant,
-		SessionID:  session,
-		RunID:      runID,
-		TaskID:     taskID,
-		StepID:     call.StepID,
-		Type:       core.EvToolStarted,
-		Visibility: core.VisibilityInternal,
-		Payload:    mustJSON(map[string]any{"tool": call.Tool.Name}),
-	})
+	if ctx.Err() != nil { // a call stored as started counts as one that may have happened
+		return model.Message{}, fmt.Errorf("tool %s: %w", call.Tool.Name, ctx.Err())
+	}
+	if err := o.emit(ctx, at.event(core.EvToolStarted, core.VisibilityInternal, map[string]any{"tool": call.Tool.Name})); err != nil {
+		return model.Message{}, err
+	}
 	callStart := time.Now()
-	res, took, cost, err := o.executeWithRetries(ctx, exec, call, budgets, tenant, session, runID, taskID)
+	res, took, cost, err := o.executeWithRetries(ctx, at, p.exec, call, p.budgets)
 	if err != nil {
 		span.RecordError(errors.New(o.Redactor.Redact(err.Error())))
 	}
 	o.Metrics.Observe("agentloop_tool_call_duration_seconds", time.Since(callStart).Seconds(), "tool", call.Tool.Name)
-	o.Budget.CommitTool(runID, call.Tool.Name, took, cost)
+	o.Budget.CommitTool(at.run, call.Tool.Name, took, cost)
 	var costErr error
 	if cost > 0 {
-		costErr = o.Budget.Commit(runID, core.Usage{CostUnits: cost})
-		o.persistUsage(ctx, tenant, runID)
+		costErr = o.Budget.Commit(at.run, core.Usage{CostUnits: cost})
 	}
-	if err != nil {
-		if fatal := ctx.Err() != nil || errors.Is(err, core.ErrBudgetExceeded) || errors.Is(err, errLoopDetected); fatal {
-			o.toolFailed(ctx, tenant, session, runID, taskID, call, tc, err, true)
+	fail := func(err error, fatal bool) (model.Message, error) {
+		msg, serr := o.toolFailed(ctx, at, call, tc, err, fatal)
+		if fatal {
 			return model.Message{}, fmt.Errorf("tool %s: %w", call.Tool.Name, err)
 		}
-		if costErr != nil {
-			o.toolFailed(ctx, tenant, session, runID, taskID, call, tc, costErr, true)
-			return model.Message{}, fmt.Errorf("tool %s: %w", call.Tool.Name, costErr)
-		}
-		return o.toolFailed(ctx, tenant, session, runID, taskID, call, tc, err, false), nil
+		return msg, serr
 	}
-	artifacts, err := o.storeArtifacts(ctx, tenant, session, runID, taskID, call, res.Artifacts)
 	if err != nil {
-		if ctx.Err() != nil {
-			o.toolFailed(ctx, tenant, session, runID, taskID, call, tc, err, true)
-			return model.Message{}, fmt.Errorf("tool %s: %w", call.Tool.Name, err)
-		}
-		return o.toolFailed(ctx, tenant, session, runID, taskID, call, tc, err, false), nil
+		return fail(cmp.Or(costErr, err), costErr != nil || ctx.Err() != nil || errors.Is(err, core.ErrBudgetExceeded) || errors.Is(err, errLoopDetected))
 	}
+	for _, a := range res.Artifacts {
+		if err := o.checkArtifactSize(cmp.Or(a.Name, call.Tool.Name), len(a.Content)); err != nil {
+			return fail(err, false)
+		}
+	}
+	output := bytes.ToValidUTF8(res.Output, []byte("\uFFFD"))
+	artifacts, events := toolArtifacts(at, call.Tool.Name, res.Artifacts)
 	o.Metrics.Add("agentloop_tool_calls_total", 1, "tool", call.Tool.Name, "outcome", "ok")
-	completed := map[string]any{"tool": call.Tool.Name, "output": json.RawMessage(res.Output)}
+	completed := map[string]any{"tool": call.Tool.Name}
+	if json.Valid(output) {
+		completed["output"] = json.RawMessage(output)
+	}
+	// Encoding rewrites the whitespace and escapes of JSON, and the model must be told the same again.
+	if !bytes.Equal(mustJSON(json.RawMessage(output)), output) {
+		completed["output_text"] = string(output)
+	}
 	if len(artifacts) > 0 {
-		completed["artifacts"] = artifacts
+		var ids []string
+		for _, a := range artifacts {
+			ids = append(ids, a.ID)
+		}
+		completed["artifacts"] = ids
 	}
 	if cost > 0 {
 		completed["cost_units"] = cost
 	}
-	o.emit(ctx, core.Event{
-		TenantID:   tenant,
-		SessionID:  session,
-		RunID:      runID,
-		TaskID:     taskID,
-		StepID:     call.StepID,
-		Type:       core.EvToolCompleted,
-		Visibility: core.VisibilityInternal,
-		Payload:    mustJSON(completed),
-	})
+	if err := o.commit(ctx, store.Change{
+		RunID: at.run, Artifacts: artifacts, Events: append(events, at.event(core.EvToolCompleted, core.VisibilityInternal, completed)),
+	}); err != nil {
+		return model.Message{}, err
+	}
 	if costErr != nil {
 		return model.Message{}, fmt.Errorf("tool %s: %w", call.Tool.Name, costErr)
 	}
@@ -283,52 +293,26 @@ func (o *Orchestrator) invokeTool(ctx context.Context, exec tool.Executor, slot 
 		Role:       model.RoleTool,
 		Name:       call.Tool.Name,
 		ToolCallID: tc.ID,
-		Content:    string(res.Output),
+		Content:    string(output),
 	}, nil
 }
 
-func failedPayload(name, msg, code string, fatal bool) map[string]any {
-	p := map[string]any{"tool": name, "error": msg}
-	if fatal {
-		p["fatal"] = code
-	}
-	return p
-}
-
-// storeArtifacts stores what a tool call produced, each with an
-// artifact_created event, and returns their IDs.
-func (o *Orchestrator) storeArtifacts(ctx context.Context, tenant core.TenantID, session core.SessionID, runID core.RunID, taskID core.TaskID, call tool.Call, produced []tool.Artifact) ([]string, error) {
-	for _, p := range produced {
-		if err := o.checkArtifactSize(cmp.Or(p.Name, call.Tool.Name), len(p.Content)); err != nil {
-			return nil, err
-		}
-	}
-	var ids []string
+// toolArtifacts returns what a tool call produced as artifacts to store, each with its artifact_created event.
+func toolArtifacts(at scope, producer string, produced []tool.Artifact) ([]store.Artifact, []core.Event) {
+	var artifacts []store.Artifact
+	var events []core.Event
 	for _, p := range produced {
 		a := store.Artifact{
-			TenantID: tenant, SessionID: session, RunID: runID, TaskID: taskID, StepID: call.StepID, Producer: call.Tool.Name,
-			Kind: cmp.Or(p.Kind, "file"), Name: cmp.Or(p.Name, call.Tool.Name), MimeType: p.MimeType, Content: p.Content, Metadata: p.Metadata,
+			ID: core.NewID(), TenantID: at.tenant, SessionID: at.session, RunID: at.run, TaskID: at.task, StepID: at.step, Producer: producer,
+			Kind: cmp.Or(p.Kind, "file"), Name: cmp.Or(p.Name, producer), MimeType: cmp.Or(p.MimeType, "application/octet-stream"),
+			Content: p.Content, Metadata: p.Metadata,
 		}
-		id, err := o.Store.PutArtifact(ctx, a)
-		if err != nil {
-			return nil, fmt.Errorf("store artifact %q: %w", a.Name, err)
-		}
-		ids = append(ids, id)
-		o.emit(ctx, core.Event{
-			TenantID:   tenant,
-			SessionID:  session,
-			RunID:      runID,
-			TaskID:     taskID,
-			StepID:     call.StepID,
-			Type:       core.EvArtifact,
-			Visibility: core.VisibilityParticipant,
-			Payload: mustJSON(map[string]any{
-				"artifact_id": id, "name": a.Name, "kind": a.Kind, "mime_type": cmp.Or(a.MimeType, "application/octet-stream"),
-				"size": len(a.Content), "producer": a.Producer,
-			}),
-		})
+		artifacts = append(artifacts, a)
+		events = append(events, at.event(core.EvArtifact, core.VisibilityParticipant, map[string]any{
+			"artifact_id": a.ID, "name": a.Name, "kind": a.Kind, "mime_type": a.MimeType, "size": len(a.Content), "producer": a.Producer,
+		}))
 	}
-	return ids, nil
+	return artifacts, events
 }
 
 func (o *Orchestrator) checkArtifactSize(name string, size int) error {
@@ -343,8 +327,8 @@ func (o *Orchestrator) checkArtifactSize(name string, size int) error {
 // idempotent and conditionally idempotent tools (each call carries its step ID
 // as idempotency key) are retried, after tool.ErrTransient or a timeout of
 // the call itself, while the run has tool calls and the tool time left.
-func (o *Orchestrator) executeWithRetries(ctx context.Context, exec tool.Executor, call tool.Call, budgets []policy.ToolBudget, tenant core.TenantID, session core.SessionID, runID core.RunID, taskID core.TaskID) (res tool.Result, took time.Duration, cost int64, err error) {
-	left, usedUp := o.Budget.ToolTimeLeft(runID, call.Tool.Name, budgets...)
+func (o *Orchestrator) executeWithRetries(ctx context.Context, at scope, exec tool.Executor, call tool.Call, budgets []policy.ToolBudget) (res tool.Result, took time.Duration, cost int64, err error) {
+	left, usedUp := o.Budget.ToolTimeLeft(at.run, call.Tool.Name, budgets...)
 	if usedUp {
 		return res, 0, 0, fmt.Errorf("tool %s used its time budget for this run", call.Tool.Name)
 	}
@@ -375,25 +359,16 @@ func (o *Orchestrator) executeWithRetries(ctx context.Context, exec tool.Executo
 		if err == nil || !o.retriesTool(ctx, call, attempt, err) {
 			return res, took, cost, err
 		}
-		if stalled, n := o.LoopDet.ObserveRetry(runID); stalled {
+		if stalled, n := o.LoopDet.ObserveRetry(at.run); stalled {
 			storm := fmt.Errorf("%w: %d retries within %s, the last of tool %s after: %w", errLoopDetected, n, o.LoopDet.RetryWindow, call.Tool.Name, err)
-			if lerr := o.onLoop(ctx, tenant, session, runID, taskID, "", map[string]any{"kind": "retry_storm", "retries": n, "tool": call.Tool.Name}, storm); lerr != nil {
+			if lerr := o.onLoop(ctx, at, "", map[string]any{"kind": "retry_storm", "retries": n, "tool": call.Tool.Name}, storm); lerr != nil {
 				return res, took, cost, lerr
 			}
 		}
-		if o.Budget.ReserveToolCall(runID) != nil {
+		if o.Budget.ReserveToolCall(at.run) != nil {
 			return res, took, cost, err
 		}
-		o.emit(ctx, core.Event{
-			TenantID:   tenant,
-			SessionID:  session,
-			RunID:      runID,
-			TaskID:     taskID,
-			StepID:     call.StepID,
-			Type:       core.EvSystem,
-			Visibility: core.VisibilityInternal,
-			Payload:    mustJSON(map[string]any{"event": "tool_call_retried", "tool": call.Tool.Name, "attempt": attempt + 1, "error": err.Error()}),
-		})
+		o.systemEvent(ctx, at, map[string]any{"event": toolCallRetried, "tool": call.Tool.Name, "attempt": attempt + 1, "error": err.Error()})
 		select {
 		case <-ctx.Done():
 			return res, took, cost, ctx.Err()
@@ -421,32 +396,56 @@ func safeExecute(ctx context.Context, exec tool.Executor, call tool.Call) (res t
 	return exec.Execute(ctx, call)
 }
 
-// toolFailed records a failed call and returns what the model is told. A fatal
+// toolFailed stores a failed call and returns what the model is told. A fatal
 // error, which fails the task, is recorded with its code so re-execution fails the same way.
-func (o *Orchestrator) toolFailed(ctx context.Context, tenant core.TenantID, session core.SessionID, runID core.RunID, taskID core.TaskID, call tool.Call, tc model.ToolCall, err error, fatal bool) model.Message {
-	o.Log.WarnContext(ctx, "tool call failed", "run_id", runID, "task_id", taskID, "tool", call.Tool.Name, "err", err)
+func (o *Orchestrator) toolFailed(ctx context.Context, at scope, call tool.Call, tc model.ToolCall, err error, fatal bool) (model.Message, error) {
+	o.Log.WarnContext(ctx, "tool call failed", "run_id", at.run, "task_id", at.task, "tool", call.Tool.Name, "err", err)
 	// A refused call's name comes from model output, so it must not become a label value.
 	label := call.Tool.Name
 	if call.Tool.ID == "" {
 		label = "unknown"
 	}
 	o.Metrics.Add("agentloop_tool_calls_total", 1, "tool", label, "outcome", "error")
-	o.emit(ctx, core.Event{
-		TenantID:   tenant,
-		SessionID:  session,
-		RunID:      runID,
-		TaskID:     taskID,
-		StepID:     call.StepID,
-		Type:       core.EvToolCompleted,
-		Visibility: core.VisibilityInternal,
-		Payload:    mustJSON(failedPayload(call.Tool.Name, o.Redactor.Redact(err.Error()), errorCode(err), fatal)),
-	})
-	return model.Message{
-		Role:       model.RoleTool,
-		Name:       call.Tool.Name,
-		ToolCallID: tc.ID,
-		Content:    string(mustJSON(map[string]string{"error": o.Redactor.Redact(err.Error())})),
+	msg := o.Redactor.Redact(err.Error())
+	failed := map[string]any{"tool": call.Tool.Name, "error": msg}
+	if fatal {
+		failed["fatal"] = errorCode(err)
 	}
+	stored := o.emit(ctx, at.at(call.StepID).event(core.EvToolCompleted, core.VisibilityInternal, failed))
+	return model.Message{Role: model.RoleTool, Name: call.Tool.Name, ToolCallID: tc.ID, Content: toolError(msg)}, stored
+}
+
+// toolError is what the model is told about a call that failed with msg.
+func toolError(msg string) string { return string(mustJSON(map[string]string{"error": msg})) }
+
+// toolResult is a tool_call_completed event's payload.
+type toolResult struct {
+	tool   string
+	output string
+	err    string
+	fatal  string // the code of an error that failed the task
+	cost   int64
+}
+
+func parseToolResult(payload json.RawMessage) (toolResult, error) {
+	var p struct {
+		Tool       string          `json:"tool"`
+		Output     json.RawMessage `json:"output"`
+		OutputText string          `json:"output_text"`
+		Error      string          `json:"error"`
+		Fatal      string          `json:"fatal"`
+		CostUnits  int64           `json:"cost_units"`
+	}
+	err := json.Unmarshal(payload, &p)
+	return toolResult{tool: p.Tool, output: cmp.Or(p.OutputText, string(p.Output)), err: p.Error, fatal: p.Fatal, cost: p.CostUnits}, err
+}
+
+// content is what the model was told about the call.
+func (r toolResult) content() string {
+	if r.err != "" {
+		return toolError(r.err)
+	}
+	return r.output
 }
 
 func hashInput(b []byte) string {

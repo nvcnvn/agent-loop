@@ -151,7 +151,7 @@ func TestExpiredApprovalCannotBeApproved(t *testing.T) {
 	}
 }
 
-func TestUpdateTaskChangesOnlyStatusOutputAndError(t *testing.T) {
+func TestCommitChangesOnlyStatusOutputAndErrorOfATask(t *testing.T) {
 	ctx := context.Background()
 	s := store.NewMemStore()
 	id, err := s.CreateTask(ctx, store.Task{
@@ -161,7 +161,7 @@ func TestUpdateTaskChangesOnlyStatusOutputAndError(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.UpdateTask(ctx, store.Task{ID: id, TenantID: core.DefaultTenant, Status: core.TaskFailed, Error: "boom"}); err != nil {
+	if _, err := s.Commit(ctx, store.Change{Tasks: []store.Task{{ID: id, TenantID: core.DefaultTenant, Status: core.TaskFailed, Error: "boom"}}}); err != nil {
 		t.Fatal(err)
 	}
 	tasks, err := s.ListRunTasks(ctx, core.DefaultTenant, "run")
@@ -200,4 +200,12 @@ func TestMemStoreRetention(t *testing.T) {
 
 func TestMemStoreLeases(t *testing.T) {
 	storetest.Leases(t, store.NewMemStore())
+}
+
+func TestMemStoreCommits(t *testing.T) {
+	storetest.Commits(t, store.NewMemStore())
+}
+
+func TestMemStoreDocuments(t *testing.T) {
+	storetest.Documents(t, store.NewMemStore())
 }

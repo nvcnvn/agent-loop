@@ -1,34 +1,32 @@
 package pg
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/nvcnvn/agent-loop/core"
 	"github.com/nvcnvn/agent-loop/store"
 )
 
 func (s *Store) CreateApproval(ctx context.Context, a store.Approval) (core.ApprovalID, error) {
-	if a.ID == "" {
-		a.ID = core.ApprovalID(core.NewID())
-	}
-	if a.Status == "" {
-		a.Status = "requested"
-	}
-	if a.CreatedAt.IsZero() {
-		a.CreatedAt = time.Now().UTC()
-	}
-	_, err := s.pool.Exec(ctx, `
-		INSERT INTO approvals (approval_id, tenant_id, run_id, step_id, reason, status, request, created_at, expires_at)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
-		string(a.ID), string(a.TenantID), nullableUUID(string(a.RunID)), nullableUUID(string(a.StepID)),
-		a.Reason, a.Status, s.Sealer.json("approvals.request", encJSON(a.Request)), a.CreatedAt, nullableTime(a.ExpiresAt),
-	)
-	if err != nil {
-		return "", mapErr(err)
+	a.ID = core.ApprovalID(uuidOrNew(string(a.ID)))
+	if _, err := s.Commit(ctx, store.Change{Approvals: []store.Approval{a}}); err != nil {
+		return "", err
 	}
 	return a.ID, nil
+}
+
+func (s *Store) insertApproval(ctx context.Context, tx pgx.Tx, a store.Approval) error {
+	_, err := tx.Exec(ctx, `
+		INSERT INTO approvals (approval_id, tenant_id, run_id, step_id, reason, status, request, created_at, expires_at)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+		uuidOrNew(string(a.ID)), string(a.TenantID), nullableUUID(string(a.RunID)), nullableUUID(string(a.StepID)),
+		cleanText(a.Reason), cmp.Or(a.Status, "requested"), s.Sealer.json("approvals.request", encJSON(a.Request)), orNow(a.CreatedAt), nullableTime(a.ExpiresAt),
+	)
+	return mapErr(err)
 }
 
 const approvalColumns = `approval_id, tenant_id, run_id, step_id, reason, status, request, resolution, created_at, resolved_at, expires_at, resolved_by`

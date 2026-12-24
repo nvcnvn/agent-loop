@@ -69,8 +69,8 @@ change increments, and visible to that tenant's runs only. A tenant's agent cann
 configured agent's name. Agents have no lifecycle status, model profile or per-agent policies.
 
 Rules:
-- A run resolves its agents when it starts and again when it resumes or is re-executed; it does
-  not pin definition versions.
+- A run stores the definitions of the agents its workflow can reach when it starts, and resumes with
+  them. Re-execution uses the current definitions.
 
 ### Workflow Template
 
@@ -143,9 +143,11 @@ Rules:
 - A run is resumable when no process holds its lease and it is unfinished, paused, failed or timed
   out. Recovery after a restart, and the periodic recovery of every process, resumes unfinished runs
   whose lease passed but leaves paused ones to a human.
-  Resuming reuses the outputs of its completed tasks, marks interrupted tasks failed, runs
-  interrupted and failed tasks again, and cancels its open approvals. Succeeded and canceled runs
-  are final.
+  Resuming reuses the outputs of its completed stages and tasks, continues interrupted and failed
+  tasks after their last stored step under the same task ID, and cancels its open approvals.
+  Succeeded and canceled runs are final.
+- Each claim of a run has a token higher than the one before, and only the holder of the last one can
+  write to the run.
 - Sub-agent execution should be represented as child tasks and optionally child runs when independent replay boundaries are needed.
 
 ### Task

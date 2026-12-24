@@ -411,30 +411,38 @@ func (o *Orchestrator) runStages(ctx context.Context, runID core.RunID, in Start
 				cancel()
 				continue
 			}
-			scope := "hand_back:" + stage.Name
-			if stalled, count := o.LoopDet.ObserveReply(runID, scope, vars[p.stages[to].Name]); stalled {
+			drafts := "hand_back:" + stage.Name
+			if stalled, count := o.LoopDet.ObserveReply(runID, drafts, vars[p.stages[to].Name]); stalled {
 				err := fmt.Errorf("%w: stage %q handed back %d near-identical drafts", errLoopDetected, stage.Name, count)
-				if err := o.onLoop(ctx, in.TenantID, in.SessionID, runID, "", scope, map[string]any{"kind": "repeated_drafts", "stage": stage.Name, "drafts": count}, err); err != nil {
+				if err := o.onLoop(ctx, in.scope(runID, ""), drafts, map[string]any{"kind": "repeated_drafts", "stage": stage.Name, "drafts": count}, err); err != nil {
 					failed = err
 					cancel()
 					continue
 				}
 			}
-			o.systemEvent(ctx, in, runID, "", map[string]any{"event": "stage_handed_back", "stage": stage.Name, "to": stage.HandBack.To, "count": handBacks[r.i]})
+			o.systemEvent(ctx, in.scope(runID, ""), map[string]any{"event": "stage_handed_back", "stage": stage.Name, "to": stage.HandBack.To, "count": handBacks[r.i]})
 			feedback[to] = r.out
 			resets = append(resets, to)
 			continue
 		}
 		if re := p.stopWhen[r.i]; re != nil && re.MatchString(r.out) {
-			o.systemEvent(ctx, in, runID, "", map[string]any{"event": "workflow_stopped", "stage": stage.Name})
+			o.systemEvent(ctx, in.scope(runID, ""), map[string]any{"event": "workflow_stopped", "stage": stage.Name})
 			stopped = true
 		}
 	}
 }
 
-// runStage runs one stage, between its approval gates, and returns its aggregated output.
+// stageCompleted names the system event that stores a stage's outputs, so resuming does not run it again.
+const stageCompleted = "stage_completed"
+
+// runStage runs one stage, between its approval gates, or takes the outputs
+// an earlier execution stored, and returns its aggregated output.
 func (o *Orchestrator) runStage(ctx context.Context, runID core.RunID, in StartRunInput, p *plan, i int, vars map[string]string, feedback string) (string, error) {
 	stage := p.stages[i]
+	if outputs, ok := in.prior.takeStage(stage.Name); ok {
+		maps.Copy(vars, outputs)
+		return outputs[stage.Name], nil
+	}
 	if stage.ApproveStart {
 		if err := o.stageGate(ctx, runID, in, stage.Name, "start", ""); err != nil {
 			return "", err
@@ -471,8 +479,17 @@ func (o *Orchestrator) runStage(ctx context.Context, runID core.RunID, in StartR
 		msg := o.Redactor.Redact(err.Error())
 		span.RecordError(errors.New(msg))
 		span.SetStatus(codes.Error, msg)
+		return out, err
 	}
-	return out, err
+	outputs := map[string]string{stage.Name: out}
+	for _, step := range stage.Agents {
+		if v, ok := vars[stage.Name+"."+step.Name]; ok {
+			outputs[stage.Name+"."+step.Name] = v
+		}
+	}
+	completed := in.scope(runID, "").event(core.EvSystem, core.VisibilityInternal, map[string]any{"event": stageCompleted, "stage": stage.Name})
+	completed.HiddenPayload = mustJSON(map[string]any{"outputs": outputs})
+	return out, o.emit(ctx, completed)
 }
 
 // stageGate waits for a human to approve starting a stage or its output.
@@ -481,7 +498,7 @@ func (o *Orchestrator) stageGate(ctx context.Context, runID core.RunID, in Start
 	if gate == "output" {
 		subject["output"] = output
 	}
-	approval, err := o.awaitApproval(ctx, in.TenantID, in.SessionID, runID, "", core.StepID(core.NewID()), "stage "+gate+" requires approval", subject, mustJSON(subject))
+	approval, err := o.awaitApproval(ctx, in.scope(runID, "").at(core.StepID(core.NewID())), "stage "+gate+" requires approval", subject, mustJSON(subject))
 	if err != nil {
 		return err
 	}

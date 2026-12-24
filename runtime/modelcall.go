@@ -13,30 +13,27 @@ import (
 )
 
 // modelCall makes one budgeted, traced and recorded model call for agent,
-// filling the request's IDs and model.
-func (o *Orchestrator) modelCall(ctx context.Context, runID core.RunID, in StartRunInput, taskID core.TaskID, agent Agent, req model.ChatRequest) (model.ChatResponse, error) {
-	if err := o.checkCost(ctx, runID, in, taskID); err != nil {
+// filling the request's IDs and model. purpose is empty for a turn of the task.
+func (o *Orchestrator) modelCall(ctx context.Context, at scope, agent Agent, purpose string, req model.ChatRequest) (model.ChatResponse, error) {
+	if err := o.checkCost(ctx, at); err != nil {
 		return model.ChatResponse{}, err
 	}
-	if err := o.Budget.ReserveModelCall(runID); err != nil {
+	if err := o.Budget.ReserveModelCall(at.run); err != nil {
 		return model.ChatResponse{}, err
 	}
-	stepID := core.StepID(core.NewID())
-	req.TenantID, req.RunID, req.StepID, req.Model = in.TenantID, runID, stepID, agent.Model
+	at.step = core.StepID(core.NewID())
+	req.TenantID, req.RunID, req.StepID, req.Model = at.tenant, at.run, at.step, agent.Model
 	// ponytail: the whole request is stored per call, so a task's stored history
 	// grows quadratically with its tool loops; store deltas if that ever matters.
-	o.emit(ctx, core.Event{
-		TenantID:      in.TenantID,
-		SessionID:     in.SessionID,
-		RunID:         runID,
-		TaskID:        taskID,
-		StepID:        stepID,
-		Type:          core.EvModelStarted,
-		Visibility:    core.VisibilityInternal,
-		ActorID:       core.AgentPrincipal(agent.Name),
-		Payload:       mustJSON(map[string]any{"model": agent.Model, "agent": agent.Name}),
-		HiddenPayload: mustJSON(map[string]any{"request": req}),
-	})
+	about := map[string]any{"model": agent.Model, "agent": agent.Name}
+	if purpose != "" {
+		about["purpose"] = purpose
+	}
+	asked := at.event(core.EvModelStarted, core.VisibilityInternal, about)
+	asked.ActorID, asked.HiddenPayload = core.AgentPrincipal(agent.Name), mustJSON(map[string]any{"request": req})
+	if err := o.emit(ctx, asked); err != nil {
+		return model.ChatResponse{}, err
+	}
 
 	releaseAgent, err := o.sems.Acquire(ctx, "agent:"+string(agent.tenant)+"/"+agent.Name, o.Concurrency.PerAgent)
 	if err != nil {
@@ -46,8 +43,8 @@ func (o *Orchestrator) modelCall(ctx context.Context, runID core.RunID, in Start
 	cctx, span := o.startSpan(ctx, "chat "+agent.Model,
 		attribute.String("gen_ai.operation.name", "chat"),
 		attribute.String("gen_ai.request.model", agent.Model),
-		attribute.String("agentloop.step_id", string(stepID)))
-	resp, err := o.chat(cctx, agent, req, Delta{RunID: runID, TaskID: taskID, StepID: stepID, Agent: agent.Name})
+		attribute.String("agentloop.step_id", string(at.step)))
+	resp, err := o.chat(cctx, agent, req, Delta{RunID: at.run, TaskID: at.task, StepID: at.step, Agent: agent.Name})
 	span.SetAttributes(
 		attribute.Int64("gen_ai.usage.input_tokens", resp.Usage.PromptTokens),
 		attribute.Int64("gen_ai.usage.output_tokens", resp.Usage.CompletionTokens),
@@ -65,21 +62,14 @@ func (o *Orchestrator) modelCall(ctx context.Context, runID core.RunID, in Start
 	o.Metrics.Add("agentloop_cost_units_total", float64(resp.Usage.CostUnits), "model", agent.Model)
 	usage := resp.Usage
 	usage.ModelCalls = 0
-	o.emit(ctx, core.Event{
-		TenantID:      in.TenantID,
-		SessionID:     in.SessionID,
-		RunID:         runID,
-		TaskID:        taskID,
-		StepID:        stepID,
-		Type:          core.EvModelCompleted,
-		Visibility:    core.VisibilityInternal,
-		ActorID:       core.AgentPrincipal(agent.Name),
-		Payload:       mustJSON(map[string]any{"usage": resp.Usage, "tool_calls": len(resp.ToolCalls)}),
-		HiddenPayload: mustJSON(map[string]any{"content": resp.Message.Content, "thinking": resp.Message.Thinking, "response": withoutRaw(resp)}),
-	})
-	commitErr := o.Budget.Commit(runID, usage)
-	o.persistUsage(ctx, in.TenantID, runID)
-	return resp, commitErr
+	budgetErr := o.Budget.Commit(at.run, usage)
+	answered := at.event(core.EvModelCompleted, core.VisibilityInternal, map[string]any{"usage": resp.Usage, "tool_calls": len(resp.ToolCalls)})
+	answered.ActorID = core.AgentPrincipal(agent.Name)
+	answered.HiddenPayload = mustJSON(map[string]any{"content": resp.Message.Content, "thinking": resp.Message.Thinking, "response": withoutRaw(resp)})
+	if err := o.emit(ctx, answered); err != nil {
+		return model.ChatResponse{}, err
+	}
+	return resp, budgetErr
 }
 
 func withoutRaw(r model.ChatResponse) model.ChatResponse {
@@ -112,18 +102,16 @@ type costGate struct {
 // checkCost asks once per execution whether a run past ApproveAbove may call
 // models again; other callers wait for that answer or their own context. When
 // the asker's context ends first, the next caller asks again.
-func (o *Orchestrator) checkCost(ctx context.Context, runID core.RunID, in StartRunInput, taskID core.TaskID) error {
+func (o *Orchestrator) checkCost(ctx context.Context, at scope) error {
 	limit := o.ApproveAbove
 	if limit.TotalTokens <= 0 && limit.CostUnits <= 0 || o.skipApprovals {
 		return nil
 	}
-	used := o.Budget.Snapshot(runID)
+	used := o.Budget.Snapshot(at.run)
 	if !(limit.TotalTokens > 0 && used.TotalTokens > limit.TotalTokens || limit.CostUnits > 0 && used.CostUnits > limit.CostUnits) {
 		return nil
 	}
-	o.mu.Lock()
-	st := o.runs[runID]
-	o.mu.Unlock()
+	st := o.state(at.run)
 	if st == nil {
 		return nil
 	}
@@ -149,7 +137,7 @@ func (o *Orchestrator) checkCost(ctx context.Context, runID core.RunID, in Start
 
 	subject := map[string]any{"gate": "cost", "total_tokens": used.TotalTokens, "cost_units": used.CostUnits,
 		"approve_above": map[string]int64{"total_tokens": limit.TotalTokens, "cost_units": limit.CostUnits}}
-	approval, err := o.awaitApproval(ctx, in.TenantID, in.SessionID, runID, taskID, core.StepID(core.NewID()), "run passed its cost approval threshold", subject, mustJSON(subject))
+	approval, err := o.awaitApproval(ctx, at.at(core.StepID(core.NewID())), "run passed its cost approval threshold", subject, mustJSON(subject))
 	status := approval.Status
 	g.mu.Lock()
 	defer g.mu.Unlock()
@@ -163,8 +151,4 @@ func (o *Orchestrator) checkCost(ctx context.Context, runID core.RunID, in Start
 		g.err = fmt.Errorf("%w: going past the cost approval threshold was not approved (%s)", core.ErrPolicyDenied, status)
 	}
 	return g.err
-}
-
-func (o *Orchestrator) persistUsage(ctx context.Context, tenant core.TenantID, runID core.RunID) {
-	o.logErr(ctx, "update run usage", o.Store.UpdateRunUsage(ctx, tenant, runID, o.Budget.Snapshot(runID)), "run_id", runID)
 }

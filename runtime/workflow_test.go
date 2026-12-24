@@ -659,7 +659,7 @@ func TestResumeFailedRun(t *testing.T) {
 	events, _ := s.ListRunEvents(ctx, core.DefaultTenant, res.RunID, 0, 0)
 	byResumer := 0
 	for _, ev := range events {
-		if strings.Contains(string(ev.Payload), "resumed") {
+		if ev.TaskID == "" && strings.Contains(string(ev.Payload), "resumed") {
 			if ev.ActorID != resumer {
 				t.Fatalf("%s %s: actor %s, want the resumer", ev.Type, ev.Payload, ev.ActorID)
 			}

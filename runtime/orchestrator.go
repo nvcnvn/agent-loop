@@ -49,7 +49,7 @@ type StartRunInput struct {
 	history []model.Message
 	parent  core.RunID
 	agents  map[string]Agent // the agents the run's tenant may use
-	reuse   *completedTasks
+	prior   *progress        // what earlier executions of the run stored; nil for a new run
 	plan    *plan
 }
 
@@ -150,6 +150,12 @@ type Orchestrator struct {
 }
 
 type runState struct {
+	token int64 // this execution's claim of the run
+
+	writing sync.Mutex // serializes the run's writes
+	usage   core.Usage // as last stored
+	failed  error      // the write that failed, after which nothing is stored
+
 	activity    sync.Mutex
 	lastAt      time.Time
 	lastEvent   string
@@ -163,6 +169,7 @@ type runState struct {
 	cancel  context.CancelCauseFunc
 	done    chan struct{}
 	result  *Result
+	stopped error // why this process stopped executing the run before its end
 	outputs map[string]string
 }
 
@@ -240,13 +247,8 @@ func (o *Orchestrator) prepareRun(ctx context.Context, in *StartRunInput) (core.
 	}
 	in.Limits = in.Limits.Fill(o.DefaultLimits).Defaults().Cap(o.MaxLimits)
 
-	if in.IdempotencyKey != "" {
-		if existing, err := o.Store.FindByIdempotency(ctx, in.TenantID, in.IdempotencyKey); err == nil {
-			if existing.SessionID != in.SessionID {
-				return "", fmt.Errorf("idempotency key used by a run of another session: %w", core.ErrConflict)
-			}
-			return existing.ID, nil
-		}
+	if existing, err := o.startedBefore(ctx, *in); existing != "" || err != nil {
+		return existing, err
 	}
 	if in.Template != "" {
 		if w := in.Workflow; len(w.Stages) > 0 || w.ToolPolicy != nil || w.Name != "" || len(w.InputSchema) > 0 {
@@ -288,6 +290,24 @@ func (o *Orchestrator) prepareRun(ctx context.Context, in *StartRunInput) (core.
 	return "", nil
 }
 
+// startedBefore returns the run that already used in's idempotency key, if any.
+func (o *Orchestrator) startedBefore(ctx context.Context, in StartRunInput) (core.RunID, error) {
+	if in.IdempotencyKey == "" {
+		return "", nil
+	}
+	existing, err := o.Store.FindByIdempotency(ctx, in.TenantID, in.IdempotencyKey)
+	if errors.Is(err, core.ErrNotFound) {
+		return "", nil
+	}
+	if err != nil {
+		return "", err
+	}
+	if existing.SessionID != in.SessionID {
+		return "", fmt.Errorf("idempotency key used by a run of another session: %w", core.ErrConflict)
+	}
+	return existing.ID, nil
+}
+
 // createRun stores a prepared run and starts it.
 func (o *Orchestrator) createRun(ctx context.Context, in StartRunInput) (core.RunID, error) {
 	if err := o.admit(false); err != nil {
@@ -300,10 +320,10 @@ func (o *Orchestrator) createRun(ctx context.Context, in StartRunInput) (core.Ru
 		}
 	}()
 
-	wfRaw, _ := json.Marshal(in.Workflow)
-	inRaw, _ := json.Marshal(in.Input)
-
-	runRec := store.Run{
+	workflow, _ := json.Marshal(in.Workflow)
+	input, _ := json.Marshal(in.Input)
+	run := store.Run{
+		ID:             core.RunID(core.NewID()),
 		TenantID:       in.TenantID,
 		SessionID:      in.SessionID,
 		Status:         core.RunQueued,
@@ -311,48 +331,42 @@ func (o *Orchestrator) createRun(ctx context.Context, in StartRunInput) (core.Ru
 		IdempotencyKey: in.IdempotencyKey,
 		ParentRunID:    in.parent,
 		StartedBy:      in.PrincipalID,
-		Workflow:       wfRaw,
-		Input:          inRaw,
+		Workflow:       workflow,
+		Agents:         agentsToStore(in),
+		Input:          input,
 		Owner:          o.Owner,
 		LeaseUntil:     time.Now().Add(o.Lease),
 	}
-	runID, err := o.Store.CreateRun(ctx, runRec)
+	queued := stateEvent(in.scope(run.ID, ""), core.RunQueued, "started")
+	queued.ActorID = in.PrincipalID
+	change := store.Change{RunID: run.ID, Create: &run, Events: []core.Event{queued}}
+	for name, img := range in.Images {
+		change.Artifacts = append(change.Artifacts, store.Artifact{
+			TenantID: in.TenantID, SessionID: in.SessionID, RunID: run.ID,
+			Kind: inputImageKind, Name: name, MimeType: img.MimeType, Content: img.Data,
+		})
+	}
+	runCtx, st, err := o.claim(run.ID, in.TenantID)
 	if err != nil {
 		return "", err
 	}
-	for name, img := range in.Images {
-		if _, err := o.Store.PutArtifact(ctx, store.Artifact{
-			TenantID: in.TenantID, SessionID: in.SessionID, RunID: runID,
-			Kind: inputImageKind, Name: name, MimeType: img.MimeType, Content: img.Data,
-		}); err != nil {
-			return "", err
+	st.token = store.FirstToken
+	o.Budget.Init(run.ID, in.Limits)
+	st.link(change.Events)
+	completeEvent(&change.Events[0])
+	change.TenantID = in.TenantID
+	if _, err := o.Store.Commit(ctx, change); err != nil {
+		o.unclaim(run.ID, st)
+		o.Budget.Forget(run.ID)
+		// Another start with the same idempotency key may have come first.
+		if existing, ferr := o.startedBefore(ctx, in); errors.Is(err, core.ErrConflict) && (existing != "" || ferr != nil) {
+			return existing, ferr
 		}
-	}
-	o.Budget.Init(runID, in.Limits)
-	if err := o.launch(runID, in); err != nil {
 		return "", err
 	}
 	started = true
-	return runID, nil
-}
-
-// launch starts the goroutine that queues and executes an admitted run.
-func (o *Orchestrator) launch(runID core.RunID, in StartRunInput) error {
-	runCtx, st, err := o.claim(runID, in.TenantID)
-	if err != nil {
-		return err
-	}
-	o.emit(runCtx, core.Event{
-		TenantID:   in.TenantID,
-		SessionID:  in.SessionID,
-		RunID:      runID,
-		Type:       core.EvRunStateChanged,
-		Visibility: core.VisibilityPublic,
-		ActorID:    in.PrincipalID,
-		Payload:    mustJSON(map[string]any{"status": core.RunQueued, "reason": "started"}),
-	})
-	go o.queueAndExecute(runCtx, runID, in, st)
-	return nil
+	go o.queueAndExecute(runCtx, run.ID, in, st)
+	return run.ID, nil
 }
 
 // claim registers the run as executing in this process, or returns
@@ -400,7 +414,11 @@ func (o *Orchestrator) Wait(ctx context.Context, tenant core.TenantID, runID cor
 		return Result{}, ctx.Err()
 	case <-st.done:
 		if st.result == nil {
-			return o.storedResult(ctx, tenant, runID)
+			res, err := o.storedResult(ctx, tenant, runID)
+			if st.stopped != nil && errors.Is(err, core.ErrNotFound) {
+				err = fmt.Errorf("%w; it stopped here: %w", err, st.stopped)
+			}
+			return res, err
 		}
 		return *st.result, runError(st.result.Status, st.result.FailureReason)
 	}
@@ -458,15 +476,9 @@ func (o *Orchestrator) Cancel(ctx context.Context, tenant core.TenantID, runID c
 		if run.Status.Terminal() {
 			return fmt.Errorf("run %s already %s: %w", runID, run.Status, core.ErrConflict)
 		}
-		o.emit(ctx, core.Event{
-			TenantID:   tenant,
-			SessionID:  run.SessionID,
-			RunID:      runID,
-			Type:       core.EvSystem,
-			Visibility: core.VisibilityAudit,
-			ActorID:    by,
-			Payload:    mustJSON(map[string]any{"event": "run_cancel_requested", "reason": reason}),
-		})
+		if err := o.auditCancel(ctx, run, by, reason); err != nil {
+			return err
+		}
 		st.cancel(nil)
 		return o.Store.RequestCancel(ctx, tenant, runID)
 	}
@@ -482,15 +494,25 @@ func (o *Orchestrator) Cancel(ctx context.Context, tenant core.TenantID, runID c
 			return err
 		}
 	}
-	// Another process executes the run, or will once it recovers it, and cancels it then.
-	if err := o.Store.RequestCancel(ctx, tenant, runID); err != nil {
+	if err := o.auditCancel(ctx, run, by, reason); err != nil {
 		return err
 	}
-	o.emit(ctx, core.Event{
-		TenantID: tenant, SessionID: run.SessionID, RunID: runID, Type: core.EvSystem, Visibility: core.VisibilityAudit, ActorID: by,
-		Payload: mustJSON(map[string]any{"event": "run_cancel_requested", "reason": reason}),
-	})
-	return nil
+	// Another process executes the run, or will once it recovers it, and cancels it then.
+	return o.Store.RequestCancel(ctx, tenant, runID)
+}
+
+// auditCancel records who asked to cancel a run and why.
+func (o *Orchestrator) auditCancel(ctx context.Context, run store.Run, by core.PrincipalID, reason string) error {
+	_, err := o.Store.Append(ctx, []core.Event{cancelRequested(run, by, reason)})
+	return err
+}
+
+func cancelRequested(run store.Run, by core.PrincipalID, reason string) core.Event {
+	at := scope{tenant: run.TenantID, session: run.SessionID, run: run.ID}
+	ev := at.event(core.EvSystem, core.VisibilityAudit, map[string]any{"event": "run_cancel_requested", "reason": reason})
+	ev.ActorID = by
+	completeEvent(&ev)
+	return ev
 }
 
 // cancelPaused cancels a paused run, holding its claim so it cannot be resumed meanwhile.
@@ -500,11 +522,15 @@ func (o *Orchestrator) cancelPaused(ctx context.Context, tenant core.TenantID, r
 		return err
 	}
 	defer o.unclaim(runID, st)
-	if err := o.Store.ClaimRun(ctx, tenant, runID, o.Owner, o.Lease); err != nil {
+	claim, err := o.Store.ClaimRun(ctx, tenant, runID, o.Owner, o.Lease)
+	if err != nil {
 		return err
 	}
+	ended := false
 	defer func() {
-		o.logErr(ctx, "release run", o.Store.ReleaseRun(context.WithoutCancel(ctx), runID, o.Owner), "run_id", runID)
+		if !ended {
+			o.giveUp(ctx, tenant, runID, claim.Token)
+		}
 	}()
 	run, err := o.Store.GetRun(ctx, tenant, runID)
 	if err != nil {
@@ -513,25 +539,22 @@ func (o *Orchestrator) cancelPaused(ctx context.Context, tenant core.TenantID, r
 	if run.Status != core.RunPaused {
 		return fmt.Errorf("run %s is %s, no longer paused: %w", runID, run.Status, core.ErrConflict)
 	}
-	o.emit(ctx, core.Event{
-		TenantID: tenant, SessionID: run.SessionID, RunID: runID, Type: core.EvSystem, Visibility: core.VisibilityAudit, ActorID: by,
-		Payload: mustJSON(map[string]any{"event": "run_cancel_requested", "reason": reason}),
+	const why = "canceled while paused"
+	canceled := scope{tenant: tenant, session: run.SessionID, run: runID}.event(core.EvRunStateChanged, core.VisibilityPublic,
+		map[string]any{"status": core.RunCanceled, "failure_reason": why})
+	canceled.ActorID = by
+	completeEvent(&canceled)
+	_, err = o.Store.Commit(ctx, store.Change{
+		TenantID: tenant, RunID: runID, Token: claim.Token,
+		Run:    store.RunUpdate{Status: core.RunCanceled, Reason: why, Release: true},
+		Events: []core.Event{cancelRequested(run, by, reason), canceled},
 	})
-	run.Status, run.FailureReason, run.EndedAt = core.RunCanceled, "canceled while paused", time.Now().UTC()
-	if err := o.Store.UpdateRun(ctx, run); err != nil {
-		return err
-	}
-	o.emit(ctx, core.Event{
-		TenantID: tenant, SessionID: run.SessionID, RunID: runID, Type: core.EvRunStateChanged, Visibility: core.VisibilityPublic, ActorID: by,
-		Payload: mustJSON(map[string]any{"status": core.RunCanceled, "failure_reason": run.FailureReason}),
-	})
-	return nil
+	ended = err == nil
+	return err
 }
 
 // execute is the main run loop.
 func (o *Orchestrator) execute(ctx context.Context, runID core.RunID, in StartRunInput, st *runState, stopLease func()) {
-	defer close(st.done)
-	leaseLost := func() bool { return errors.Is(context.Cause(ctx), errLeaseLost) }
 	ctx, stopTimer := context.WithTimeout(ctx, in.Limits.MaxRuntime)
 	defer stopTimer()
 
@@ -564,7 +587,8 @@ func (o *Orchestrator) execute(ctx context.Context, runID core.RunID, in StartRu
 		finalStatus = core.RunCanceled
 		failureReason = "canceled while queued"
 	} else {
-		o.transitionRun(ctx, runID, in.TenantID, core.RunRunning, "")
+		_ = o.commit(ctx, store.Change{RunID: runID, Run: store.RunUpdate{Status: core.RunRunning},
+			Events: []core.Event{stateEvent(in.scope(runID, ""), core.RunRunning, "")}})
 		history, err := o.sessionHistory(ctx, in, runID)
 		if err != nil {
 			finalStatus = core.RunFailed
@@ -610,63 +634,47 @@ func (o *Orchestrator) execute(ctx context.Context, runID core.RunID, in StartRu
 	usage.Runtime += time.Since(startedAt)
 
 	stopIdleWatch()
-	lost := !o.stillLeased(runID, stopLease, leaseLost)
-	releaseLease := func() {
-		if !lost {
-			o.logErr(ctx, "release run", o.Store.ReleaseRun(context.Background(), runID, o.Owner), "run_id", runID)
-		}
-	}
-
-	if cause := context.Cause(ctx); lost || finalStatus == core.RunCanceled && errors.Is(cause, errShutdown) {
-		if !lost {
-			o.logErr(ctx, "update run usage", o.Store.UpdateRunUsage(context.Background(), in.TenantID, runID, usage), "run_id", runID)
-		}
-		releaseLease()
+	stopLease()
+	done := func() {
 		o.LoopDet.Reset(runID)
 		o.Budget.Forget(runID)
 		o.mu.Lock()
 		delete(o.runs, runID)
 		o.mu.Unlock()
-		log.InfoContext(ctx, "run stopped without a final status", "cause", cause)
+	}
+	// Whatever stopped this execution, a run that got to its end or to a pause has that recorded.
+	var final error
+	if !interrupted(ctx) || finalStatus == core.RunSucceeded || finalStatus == core.RunPaused {
+		output, _ := json.Marshal(stageOutputs)
+		at := in.scope(runID, "")
+		var events []core.Event
+		if finalStatus == core.RunFailed || finalStatus == core.RunTimedOut {
+			if runErr == nil {
+				runErr = errors.New(failureReason)
+			}
+			events = append(events, errorEvent(at, core.VisibilityParticipant, runErr, map[string]any{"scope": "run"}))
+		}
+		final = o.commit(ctx, store.Change{
+			RunID:  runID,
+			Run:    store.RunUpdate{Status: finalStatus, Reason: failureReason, Usage: &usage, Output: output, Release: true},
+			Tasks:  in.prior.abandoned(),
+			Events: append(events, at.event(core.EvRunStateChanged, core.VisibilityPublic, map[string]any{"status": finalStatus, "failure_reason": failureReason})),
+		})
+	} else {
+		final = context.Cause(ctx)
+		// Not released after a failed write: the lease then runs out first, and this start counts toward maxStalls.
+		if errors.Is(final, errShutdown) {
+			_ = o.commit(ctx, store.Change{RunID: runID, Run: store.RunUpdate{Usage: &usage, Release: true}})
+		}
+	}
+	if final != nil {
+		finalStatus, failureReason = core.RunRunning, ""
+		st.stopped = final
+		done()
+		log.WarnContext(ctx, "run stopped before its end; another execution continues it", "cause", final)
 		return
 	}
-
-	cur, err := o.Store.GetRun(context.Background(), in.TenantID, runID)
-	if err == nil {
-		cur.Status = finalStatus
-		cur.Usage = usage
-		cur.FailureReason = failureReason
-		if finalStatus != core.RunPaused {
-			cur.EndedAt = time.Now().UTC()
-		}
-		cur.Output, _ = json.Marshal(stageOutputs)
-		err = o.Store.UpdateRun(context.Background(), cur)
-	}
-	o.logErr(ctx, "persist final run state", err, "run_id", runID)
-	finalStored := err == nil
-	if finalStatus == core.RunFailed || finalStatus == core.RunTimedOut {
-		if runErr == nil {
-			runErr = errors.New(failureReason)
-		}
-		o.recordError(context.Background(), in, runID, "", core.VisibilityParticipant, runErr, map[string]any{"scope": "run"})
-	}
-	o.emit(context.Background(), core.Event{
-		TenantID:   in.TenantID,
-		SessionID:  in.SessionID,
-		RunID:      runID,
-		Type:       core.EvRunStateChanged,
-		Visibility: core.VisibilityPublic,
-		Payload:    mustJSON(map[string]any{"status": finalStatus, "failure_reason": failureReason}),
-	})
-	o.LoopDet.Reset(runID)
-	o.Budget.Forget(runID)
-	releaseLease()
-	// Wait answers released runs from the store, so keep the state when the final write failed.
-	if finalStored {
-		o.mu.Lock()
-		delete(o.runs, runID)
-		o.mu.Unlock()
-	}
+	done()
 	level := slog.LevelInfo
 	if finalStatus == core.RunFailed {
 		level = slog.LevelWarn

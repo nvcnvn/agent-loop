@@ -1,45 +1,51 @@
 package pg
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
-	"time"
+	"slices"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/nvcnvn/agent-loop/core"
 	"github.com/nvcnvn/agent-loop/store"
 )
 
 func (s *Store) PutArtifact(ctx context.Context, a store.Artifact) (string, error) {
-	if a.ID == "" {
-		a.ID = core.NewID()
+	a.ID = uuidOrNew(a.ID)
+	if _, err := s.Commit(ctx, store.Change{Artifacts: []store.Artifact{a}}); err != nil {
+		return "", err
 	}
-	if a.MimeType == "" {
-		a.MimeType = "application/octet-stream"
+	return a.ID, nil
+}
+
+// insertArtifacts takes the names' locks in one order, so two changes of the same names cannot wait for each other.
+func (s *Store) insertArtifacts(ctx context.Context, tx pgx.Tx, artifacts []store.Artifact) error {
+	var names []string
+	for _, a := range artifacts {
+		names = append(names, string(a.SessionID)+"/"+cleanText(a.Name))
 	}
-	if a.CreatedAt.IsZero() {
-		a.CreatedAt = time.Now().UTC()
+	slices.Sort(names)
+	for _, name := range slices.Compact(names) {
+		// Puts of one name take turns, so each reads the version the one before it wrote.
+		if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, name); err != nil {
+			return mapErr(err)
+		}
 	}
-	a.Size = int64(len(a.Content))
-	tx, err := s.pool.Begin(ctx)
-	if err != nil {
-		return "", mapErr(err)
+	for _, a := range artifacts {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO artifacts (`+artifactColumns+`)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,
+			        (SELECT COALESCE(max(version), 0) + 1 FROM artifacts WHERE session_id=$3 AND name=$9),
+			        $10,$11,$12,$13,$14)`,
+			uuidOrNew(a.ID), string(a.TenantID), string(a.SessionID), nullableUUID(string(a.RunID)), nullableUUID(string(a.TaskID)),
+			nullableUUID(string(a.StepID)), cleanText(a.Producer), cleanText(a.Kind), cleanText(a.Name), cleanText(cmp.Or(a.MimeType, "application/octet-stream")), int64(len(a.Content)),
+			s.Sealer.bytes("artifacts.content", a.Content), encJSON(a.Metadata), orNow(a.CreatedAt),
+		); err != nil {
+			return mapErr(err)
+		}
 	}
-	defer tx.Rollback(ctx)
-	// Puts of one name take turns, so each reads the version the one before it wrote.
-	if _, err := tx.Exec(ctx, `SELECT pg_advisory_xact_lock(hashtextextended($1::text || '/' || $2, 0))`, string(a.SessionID), a.Name); err != nil {
-		return "", mapErr(err)
-	}
-	if _, err := tx.Exec(ctx, `
-		INSERT INTO artifacts (`+artifactColumns+`)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,
-		        (SELECT COALESCE(max(version), 0) + 1 FROM artifacts WHERE session_id=$3 AND name=$9),
-		        $10,$11,$12,$13,$14)`,
-		a.ID, string(a.TenantID), string(a.SessionID), nullableUUID(string(a.RunID)), nullableUUID(string(a.TaskID)),
-		nullableUUID(string(a.StepID)), a.Producer, a.Kind, a.Name, a.MimeType, a.Size, s.Sealer.bytes("artifacts.content", a.Content), encJSON(a.Metadata), a.CreatedAt,
-	); err != nil {
-		return "", mapErr(err)
-	}
-	return a.ID, mapErr(tx.Commit(ctx))
+	return nil
 }
 
 const artifactColumns = `artifact_id, tenant_id, session_id, run_id, task_id, step_id, producer, kind, name, version, mime_type, size_bytes, content, metadata, created_at`

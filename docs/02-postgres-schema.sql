@@ -2,8 +2,10 @@
 -- Assumptions:
 -- - PostgreSQL 18 provides uuidv7().
 -- - pgvector is available for embeddings.
--- - jsonb schemas use application-level JSON Schema validation first, database constraints second.
--- - With encryption at rest on, a sealed jsonb column holds a JSON string "sealed:v1:<key id>:<base64>",
+-- - JSON columns use application-level JSON Schema validation first, database constraints second.
+-- - What a model or tool said is json, not jsonb: json keeps a document byte for byte, which resuming
+--   and re-execution depend on, while jsonb reorders its keys and refuses \u0000.
+-- - With encryption at rest on, a sealed json column holds a JSON string "sealed:v1:<key id>:<base64>",
 --   and a sealed text or bytea column holds that string itself.
 
 CREATE EXTENSION IF NOT EXISTS vector;
@@ -161,6 +163,12 @@ CREATE TABLE runs (
     ended_at timestamptz,
     owner text,                     -- the process holding the run's lease
     lease_until timestamptz,
+    lease_token bigint NOT NULL DEFAULT 0,  -- raised by each claim and release; a write of the run names it
+    stalls integer NOT NULL DEFAULT 0,      -- how often it began running since it last got anywhere
+    workflow json,
+    agents json,                    -- the definitions the run started with
+    input json,
+    output json,
     cancel_requested boolean NOT NULL DEFAULT false,
     updated_at timestamptz NOT NULL DEFAULT now(),
     UNIQUE (tenant_id, idempotency_key)
@@ -178,8 +186,8 @@ CREATE TABLE tasks (
     status task_status NOT NULL DEFAULT 'pending',
     depth integer NOT NULL DEFAULT 0 CHECK (depth >= 0),
     attempt integer NOT NULL DEFAULT 1 CHECK (attempt >= 1),
-    input jsonb NOT NULL DEFAULT '{}'::jsonb,
-    output jsonb,
+    input json NOT NULL DEFAULT '{}'::json,
+    output json,
     error jsonb,
     deadline_at timestamptz,
     created_at timestamptz NOT NULL DEFAULT now(),
@@ -253,8 +261,8 @@ CREATE TABLE run_events (
     parent_event_id uuid,
     correlation_id uuid NOT NULL DEFAULT uuidv7(),
     causation_id uuid,
-    payload jsonb NOT NULL DEFAULT '{}'::jsonb,
-    hidden_payload jsonb,
+    payload json NOT NULL DEFAULT '{}'::json,
+    hidden_payload json,
     occurred_at timestamptz NOT NULL DEFAULT now(),
     recorded_at timestamptz NOT NULL DEFAULT now(),
     UNIQUE (run_id, sequence),
@@ -265,7 +273,6 @@ CREATE TABLE run_events (
 CREATE INDEX run_events_run_seq_idx ON run_events (run_id, sequence);
 CREATE INDEX run_events_session_seq_idx ON run_events (session_id, session_sequence);
 CREATE INDEX run_events_public_idx ON run_events (run_id, sequence) WHERE visibility IN ('public', 'participant');
-CREATE INDEX run_events_payload_gin_idx ON run_events USING gin (payload);
 
 CREATE TABLE messages (
     message_id uuid PRIMARY KEY DEFAULT uuidv7(),
@@ -344,8 +351,8 @@ CREATE TABLE approvals (
     resolved_by uuid REFERENCES principals(principal_id),
     status approval_status NOT NULL DEFAULT 'requested',
     reason text NOT NULL,
-    request_payload jsonb NOT NULL DEFAULT '{}'::jsonb,
-    resolution_payload jsonb,
+    request_payload json NOT NULL DEFAULT '{}'::json,
+    resolution_payload json,
     requested_at timestamptz NOT NULL DEFAULT now(),
     expires_at timestamptz,
     resolved_at timestamptz
@@ -388,7 +395,7 @@ CREATE TABLE artifacts (
     content jsonb,
     size_bytes bigint,
     checksum text,
-    metadata jsonb NOT NULL DEFAULT '{}'::jsonb,
+    metadata json NOT NULL DEFAULT '{}'::json,
     created_at timestamptz NOT NULL DEFAULT now(),
     UNIQUE (session_id, name, version),
     CHECK (storage_uri IS NOT NULL OR content IS NOT NULL)

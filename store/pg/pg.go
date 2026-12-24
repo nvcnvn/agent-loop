@@ -1,9 +1,9 @@
 // Package pg implements store.Store on top of PostgreSQL using pgx v5.
 //
 // All methods enforce tenant isolation by including tenant_id in their
-// predicates. Sequence allocation for run_events uses an upsert against
-// event_counters within the same transaction as the insert, which is
-// strictly monotonic under concurrent writers.
+// predicates. Commit writes a change in one transaction, taking its locks in
+// the order sessions, run, artifact names, event counters. The counters give
+// events strictly increasing sequences under concurrent writers.
 //
 // Subscribe and WaitForApproval are pushed: Append and resolving approvals
 // NOTIFY, and each Store LISTENs on one connection of its own, outside the
@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -64,6 +65,18 @@ func uuidOrNew(id string) string {
 		return core.NewID()
 	}
 	return id
+}
+
+// cleanText drops what a text column cannot hold: NUL characters and invalid UTF-8.
+func cleanText(s string) string {
+	return strings.ToValidUTF8(strings.ReplaceAll(s, "\x00", ""), "\uFFFD")
+}
+
+func orNow(t time.Time) time.Time {
+	if t.IsZero() {
+		return time.Now().UTC()
+	}
+	return t
 }
 
 func nullableUUID(s string) any {

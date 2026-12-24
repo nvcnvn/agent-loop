@@ -263,34 +263,6 @@ func TestPg_ApprovalResolveRoundtrip(t *testing.T) {
 	}
 }
 
-func TestPg_UpdateRunStatusAndUsage(t *testing.T) {
-	s := freshStore(t)
-	ctx := context.Background()
-	sid, _ := s.CreateSession(ctx, store.Session{TenantID: core.DefaultTenant, CreatedBy: core.DefaultPrincipal})
-	rid, _ := s.CreateRun(ctx, store.Run{TenantID: core.DefaultTenant, SessionID: sid, Status: core.RunQueued})
-	if err := s.UpdateRunStatus(ctx, core.DefaultTenant, rid, core.RunRunning, ""); err != nil {
-		t.Fatal(err)
-	}
-	want := core.Usage{ModelCalls: 2, ToolCalls: 3, PromptTokens: 40}
-	if err := s.UpdateRunUsage(ctx, core.DefaultTenant, rid, want); err != nil {
-		t.Fatal(err)
-	}
-	run, err := s.GetRun(ctx, core.DefaultTenant, rid)
-	if err != nil || run.Usage != want || run.Status != core.RunRunning {
-		t.Fatalf("run=%+v err=%v", run, err)
-	}
-	if err := s.UpdateRunUsage(ctx, "00000000-0000-0000-0000-0000000000bb", rid, want); !errors.Is(err, core.ErrNotFound) {
-		t.Fatalf("cross-tenant update err=%v", err)
-	}
-	if err := s.UpdateRunStatus(ctx, core.DefaultTenant, rid, core.RunAwaitingApproval, "gate"); err != nil {
-		t.Fatal(err)
-	}
-	run, err = s.GetRun(ctx, core.DefaultTenant, rid)
-	if err != nil || run.Usage != want || run.Status != core.RunAwaitingApproval || run.FailureReason != "gate" || run.StartedAt.IsZero() {
-		t.Fatalf("after status update run=%+v err=%v", run, err)
-	}
-}
-
 func TestPg_ListUnfinishedRuns(t *testing.T) {
 	s := freshStore(t)
 	ctx := context.Background()
@@ -441,6 +413,88 @@ func TestPg_EndToEndRunOverREST(t *testing.T) {
 	}
 }
 
+// failOnce loses one commit, the first that fail picks.
+type failOnce struct {
+	store.Store
+	once sync.Once
+	fail func(store.Change) bool
+}
+
+func (f *failOnce) Commit(ctx context.Context, c store.Change) (_ []core.Event, err error) {
+	if f.fail(c) {
+		f.once.Do(func() { err = errors.New("connection lost") })
+	}
+	if err != nil {
+		return nil, err
+	}
+	return f.Store.Commit(ctx, c)
+}
+
+func TestPg_ResumeAndReExecuteKeepToolOutput(t *testing.T) {
+	s := freshStore(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	outputs := map[string]string{"object": `{"b":1,"a":2}`, "nul": `{"a":"x\u0000y"}`, "text": "raw \x00 bytes", "latin1": "{\"a\":\"caf\xe9\"}"}
+	reg := tool.NewRegistry()
+	var keys []string
+	for name, output := range outputs {
+		if err := reg.Register(core.ToolDefinition{ID: core.ToolID(name), Name: name, Idempotency: core.IdemIdempotent}, tool.ExecutorFunc(func(_ context.Context, c tool.Call) (tool.Result, error) {
+			if name == "nul" {
+				keys = append(keys, c.IdempotencyKey)
+			}
+			return tool.Result{Output: json.RawMessage(output), Artifacts: []tool.Artifact{{Name: name + "\x00\xe9", Metadata: map[string]any{"title": "x\x00"}}}}, nil
+		})); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var calls []model.ToolCall
+	for _, name := range []string{"object", "nul", "text", "latin1"} {
+		calls = append(calls, model.ToolCall{ID: name, Name: name, Input: json.RawMessage(`{"z":1,"a":"<b>"}`)})
+	}
+	prov := model.NewMockProvider(model.MockResponse{ToolCalls: calls}, model.MockResponse{Content: "done \x00"})
+	process := func(owner string, st store.Store) *runtime.Orchestrator {
+		o := runtime.NewOrchestrator(st, reg, []runtime.Agent{{Name: "a", Model: "m", Provider: prov, Tools: []string{"object", "nul", "text", "latin1"}}})
+		o.Owner, o.Lease = owner, 200*time.Millisecond
+		return o
+	}
+	first := process("first", &failOnce{Store: s, fail: func(c store.Change) bool {
+		last := len(c.Events) - 1
+		return last >= 0 && c.Events[last].Type == core.EvToolCompleted && strings.Contains(string(c.Events[last].Payload), "nul")
+	}})
+	sid, err := s.CreateSession(ctx, store.Session{TenantID: core.DefaultTenant, CreatedBy: core.DefaultPrincipal})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err := first.StartRun(ctx, runtime.StartRunInput{SessionID: sid, Workflow: runtime.Workflow{Stages: []runtime.Stage{{Name: "s", Agents: []runtime.AgentStep{{Name: "a", Prompt: "go"}}}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := first.Wait(ctx, core.DefaultTenant, run); err == nil {
+		t.Fatal("the run ended although a tool result was not stored")
+	}
+	second := process("second", s)
+	for n := 0; n == 0; time.Sleep(20 * time.Millisecond) {
+		if n, err = second.Recover(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if res, err := second.Wait(ctx, core.DefaultTenant, run); err != nil || !strings.HasPrefix(res.Outputs["s"], "done") {
+		t.Fatalf("result %+v: %v", res, err)
+	}
+	if len(keys) != 2 || keys[0] != keys[1] {
+		t.Fatalf("the cut-off call ran with keys %q, want one key twice", keys)
+	}
+	last := prov.Calls()[len(prov.Calls())-1]
+	for _, m := range last.Messages[len(last.Messages)-4:] {
+		if want := strings.ToValidUTF8(outputs[m.Name], "\uFFFD"); m.Content != want {
+			t.Errorf("the model was told %q by %s, want %q", m.Content, m.Name, want)
+		}
+	}
+	if _, err := second.ReExecute(ctx, core.DefaultTenant, run, core.DefaultPrincipal); err != nil {
+		t.Fatalf("re-execution: %v", err)
+	}
+}
+
 func TestPg_Approvals(t *testing.T) {
 	s := freshStore(t)
 	ctx := context.Background()
@@ -586,13 +640,12 @@ func TestPg_SealedColumns(t *testing.T) {
 	must(err)
 	rid, err := s.CreateRun(ctx, store.Run{TenantID: core.DefaultTenant, SessionID: sid, Input: json.RawMessage(`{"q":"` + secret + `"}`)})
 	must(err)
-	run, err := s.GetRun(ctx, core.DefaultTenant, rid)
+	_, err = s.Commit(ctx, store.Change{TenantID: core.DefaultTenant, RunID: rid, Run: store.RunUpdate{Output: json.RawMessage(`{"a":"` + secret + `"}`)}})
 	must(err)
-	run.Output = json.RawMessage(`{"a":"` + secret + `"}`)
-	must(s.UpdateRun(ctx, run))
 	tid, err := s.CreateTask(ctx, store.Task{TenantID: core.DefaultTenant, RunID: rid, AgentName: "a", Status: core.TaskPending, Input: json.RawMessage(`{"q":"` + secret + `"}`)})
 	must(err)
-	must(s.UpdateTask(ctx, store.Task{ID: tid, TenantID: core.DefaultTenant, RunID: rid, Status: core.TaskCompleted, Output: json.RawMessage(`{"a":"` + secret + `"}`)}))
+	_, err = s.Commit(ctx, store.Change{Tasks: []store.Task{{ID: tid, TenantID: core.DefaultTenant, RunID: rid, Status: core.TaskCompleted, Output: json.RawMessage(`{"a":"` + secret + `"}`)}}})
+	must(err)
 	_, err = s.Append(ctx, []core.Event{{TenantID: core.DefaultTenant, SessionID: sid, RunID: rid, Type: core.EvSystem, Visibility: core.VisibilityInternal,
 		Payload: json.RawMessage(`{"out":"` + secret + `"}`), HiddenPayload: json.RawMessage(`{"thinking":"` + secret + `"}`)}})
 	must(err)
@@ -620,7 +673,7 @@ func TestPg_SealedColumns(t *testing.T) {
 	if run, err := s.GetRun(ctx, core.DefaultTenant, rid); err != nil || !strings.Contains(string(run.Input), secret) || !strings.Contains(string(run.Output), secret) {
 		t.Fatalf("run %s %s err=%v", run.Input, run.Output, err)
 	}
-	if run, err := s.GetRun(ctx, core.DefaultTenant, oldRun); err != nil || string(run.Input) != `{"q": "before sealing"}` {
+	if run, err := s.GetRun(ctx, core.DefaultTenant, oldRun); err != nil || string(run.Input) != `{"q":"before sealing"}` {
 		t.Fatalf("plain run written before sealing: %s err=%v", run.Input, err)
 	}
 	tasks, err := s.ListRunTasks(ctx, core.DefaultTenant, rid)
@@ -655,4 +708,12 @@ func TestPg_SealedColumns(t *testing.T) {
 
 func TestPg_Leases(t *testing.T) {
 	storetest.Leases(t, freshStore(t))
+}
+
+func TestPg_Commits(t *testing.T) {
+	storetest.Commits(t, freshStore(t))
+}
+
+func TestPg_Documents(t *testing.T) {
+	storetest.Documents(t, freshStore(t))
 }

@@ -1,161 +1,133 @@
 package pg
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/nvcnvn/agent-loop/core"
 	"github.com/nvcnvn/agent-loop/store"
 )
 
 func (s *Store) CreateRun(ctx context.Context, r store.Run) (core.RunID, error) {
-	if r.ID == "" {
-		r.ID = core.RunID(core.NewID())
-	}
-	if r.Status == "" {
-		r.Status = core.RunQueued
-	}
-	if r.QueuedAt.IsZero() {
-		r.QueuedAt = time.Now().UTC()
-	}
-	limits, _ := json.Marshal(r.Limits)
-	usage, _ := json.Marshal(r.Usage)
-
-	_, err := s.pool.Exec(ctx, `
-		INSERT INTO runs (run_id, tenant_id, session_id, parent_run_id, status,
-		                  limits, usage_totals, failure_reason, idempotency_key,
-		                  workflow, input, output, queued_at, started_at, ended_at, started_by, updated_at,
-		                  owner, lease_until)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16, now(),
-		        $17, CASE WHEN $17::text IS NULL THEN NULL ELSE now() + make_interval(secs => $18) END)`,
-		string(r.ID), string(r.TenantID), string(r.SessionID), nullableUUID(string(r.ParentRunID)),
-		string(r.Status), limits, usage, r.FailureReason, nullable(r.IdempotencyKey),
-		nullableJSON(r.Workflow), nullableJSON(s.Sealer.json("runs.input", r.Input)), nullableJSON(s.Sealer.json("runs.output", r.Output)),
-		r.QueuedAt, nullableTime(r.StartedAt), nullableTime(r.EndedAt), nullableUUID(string(r.StartedBy)),
-		nullable(r.Owner), time.Until(r.LeaseUntil).Seconds(),
-	)
-	if err != nil {
-		if errors.Is(mapErr(err), core.ErrConflict) && r.IdempotencyKey != "" {
-			if existing, gerr := s.FindByIdempotency(ctx, r.TenantID, r.IdempotencyKey); gerr == nil {
-				return existing.ID, core.ErrConflict
-			}
+	r.ID = core.RunID(uuidOrNew(string(r.ID)))
+	_, err := s.Commit(ctx, store.Change{TenantID: r.TenantID, RunID: r.ID, Create: &r})
+	if errors.Is(err, core.ErrConflict) && r.IdempotencyKey != "" {
+		if existing, gerr := s.FindByIdempotency(ctx, r.TenantID, r.IdempotencyKey); gerr == nil {
+			return existing.ID, core.ErrConflict
 		}
-		return "", mapErr(err)
+	}
+	if err != nil {
+		return "", err
 	}
 	return r.ID, nil
+}
+
+func (s *Store) insertRun(ctx context.Context, tx pgx.Tx, r store.Run) error {
+	limits, _ := json.Marshal(r.Limits)
+	usage, _ := json.Marshal(r.Usage)
+	_, err := tx.Exec(ctx, `
+		INSERT INTO runs (run_id, tenant_id, session_id, parent_run_id, status,
+		                  limits, usage_totals, failure_reason, idempotency_key,
+		                  workflow, agents, input, output, queued_at, started_at, ended_at, started_by, updated_at,
+		                  owner, lease_until, lease_token)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17, now(),
+		        $18, CASE WHEN $18::text IS NULL THEN NULL ELSE now() + make_interval(secs => $19) END,
+		        CASE WHEN $18::text IS NULL THEN 0 ELSE $20::bigint END)`,
+		string(r.ID), string(r.TenantID), string(r.SessionID), nullableUUID(string(r.ParentRunID)),
+		string(cmp.Or(r.Status, core.RunQueued)), limits, usage, cleanText(r.FailureReason), nullable(r.IdempotencyKey),
+		nullableJSON(r.Workflow), nullableJSON(r.Agents), nullableJSON(s.Sealer.json("runs.input", r.Input)), nullableJSON(s.Sealer.json("runs.output", r.Output)),
+		orNow(r.QueuedAt), nullableTime(r.StartedAt), nullableTime(r.EndedAt), nullableUUID(string(r.StartedBy)),
+		nullable(r.Owner), time.Until(r.LeaseUntil).Seconds(), store.FirstToken,
+	)
+	return mapErr(err)
+}
+
+// lockRun checks that the change's run exists and its writer still holds it.
+// The lock makes a new claim wait until the change is committed.
+func lockRun(ctx context.Context, tx pgx.Tx, c store.Change) error {
+	var token int64
+	if err := tx.QueryRow(ctx, `SELECT lease_token FROM runs WHERE run_id=$1 AND tenant_id=$2 FOR NO KEY UPDATE`,
+		string(c.RunID), string(c.TenantID)).Scan(&token); err != nil {
+		return mapErr(err)
+	}
+	if c.Token != 0 && c.Token != token {
+		return fmt.Errorf("run %s: %w", c.RunID, store.ErrClaimLost)
+	}
+	return nil
+}
+
+func (s *Store) updateRun(ctx context.Context, tx pgx.Tx, c store.Change) error {
+	u := c.Run
+	if u.Status == "" && u.Usage == nil && u.Output == nil && !u.Release && !c.Advances() {
+		return nil
+	}
+	var usage []byte
+	if u.Usage != nil {
+		usage, _ = json.Marshal(u.Usage)
+	}
+	_, err := tx.Exec(ctx, `
+		UPDATE runs SET
+			status=CASE WHEN $2='' THEN status ELSE $2 END,
+			failure_reason=CASE WHEN $2='' THEN failure_reason ELSE $3 END,
+			started_at=CASE WHEN $2='running' THEN coalesce(started_at, now()) ELSE started_at END,
+			ended_at=CASE WHEN $2='' THEN ended_at WHEN $4 THEN now() END,
+			usage_totals=coalesce($5::jsonb, usage_totals),
+			output=coalesce($6::json, output),
+			stalls=CASE WHEN $7 THEN 0 WHEN $2='running' THEN stalls + 1 ELSE stalls END,
+			owner=CASE WHEN $8 THEN NULL ELSE owner END,
+			lease_until=CASE WHEN $8 THEN NULL ELSE lease_until END,
+			lease_token=lease_token + CASE WHEN $8 THEN 1 ELSE 0 END,
+			updated_at=now()
+		WHERE run_id=$1`,
+		string(c.RunID), string(u.Status), cleanText(u.Reason), u.Status.Terminal(),
+		nullableJSON(usage), nullableJSON(s.Sealer.json("runs.output", u.Output)), c.Advances(), u.Release)
+	return mapErr(err)
 }
 
 func (s *Store) GetRun(ctx context.Context, tenant core.TenantID, id core.RunID) (store.Run, error) {
 	row := s.pool.QueryRow(ctx, `
 		SELECT run_id, tenant_id, session_id, parent_run_id, status, limits, usage_totals,
-		       failure_reason, idempotency_key, workflow, input, output,
+		       failure_reason, idempotency_key, workflow, agents, input, output,
 		       queued_at, started_at, ended_at, started_by, owner, lease_until, cancel_requested
 		FROM runs WHERE run_id=$1 AND tenant_id=$2`, string(id), string(tenant))
 	return s.scanRun(row)
 }
 
-func (s *Store) ClaimRun(ctx context.Context, tenant core.TenantID, id core.RunID, owner string, lease time.Duration) error {
-	tag, err := s.pool.Exec(ctx, `
-		UPDATE runs SET owner=$3, lease_until=now() + make_interval(secs => $4)
-		WHERE run_id=$1 AND tenant_id=$2 AND (owner IS NULL OR owner=$3 OR lease_until < now())`,
-		string(id), string(tenant), owner, lease.Seconds())
-	if err != nil {
-		return mapErr(err)
-	}
-	if tag.RowsAffected() == 0 {
+func (s *Store) ClaimRun(ctx context.Context, tenant core.TenantID, id core.RunID, owner string, lease time.Duration) (store.Claim, error) {
+	var c store.Claim
+	err := s.pool.QueryRow(ctx, `
+		UPDATE runs SET owner=$3, lease_until=now() + make_interval(secs => $4), lease_token=lease_token + 1
+		WHERE run_id=$1 AND tenant_id=$2 AND (owner IS NULL OR owner=$3 OR lease_until < now())
+		RETURNING lease_token, stalls`,
+		string(id), string(tenant), owner, lease.Seconds()).Scan(&c.Token, &c.Stalls)
+	if errors.Is(err, pgx.ErrNoRows) {
 		if _, err := s.GetRun(ctx, tenant, id); err != nil {
-			return err
+			return store.Claim{}, err
 		}
-		return fmt.Errorf("run %s is held by another process: %w", id, core.ErrConflict)
+		return store.Claim{}, fmt.Errorf("run %s is held by another process: %w", id, core.ErrConflict)
 	}
-	return nil
+	return c, mapErr(err)
 }
 
-func (s *Store) RenewLeases(ctx context.Context, owner string, runs []core.RunID, lease time.Duration) (map[core.RunID]bool, error) {
-	ids := make([]string, len(runs))
-	for i, id := range runs {
-		ids[i] = string(id)
-	}
-	rows, err := s.pool.Query(ctx, `
+func (s *Store) RenewClaim(ctx context.Context, id core.RunID, token int64, lease time.Duration) (bool, error) {
+	var cancel bool
+	err := s.pool.QueryRow(ctx, `
 		UPDATE runs SET lease_until=now() + make_interval(secs => $3)
-		WHERE owner=$1 AND run_id = ANY($2::uuid[])
-		RETURNING run_id, cancel_requested`, owner, ids, lease.Seconds())
-	if err != nil {
-		return nil, mapErr(err)
+		WHERE run_id=$1 AND lease_token=$2
+		RETURNING cancel_requested`, string(id), token, lease.Seconds()).Scan(&cancel)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, fmt.Errorf("run %s: %w", id, store.ErrClaimLost)
 	}
-	defer rows.Close()
-	held := map[core.RunID]bool{}
-	for rows.Next() {
-		var id string
-		var cancel bool
-		if err := rows.Scan(&id, &cancel); err != nil {
-			return nil, err
-		}
-		held[core.RunID(id)] = cancel
-	}
-	return held, mapErr(rows.Err())
-}
-
-func (s *Store) ReleaseRun(ctx context.Context, id core.RunID, owner string) error {
-	_, err := s.pool.Exec(ctx, `UPDATE runs SET owner=NULL, lease_until=NULL WHERE run_id=$1 AND owner=$2`, string(id), owner)
-	return mapErr(err)
+	return cancel, mapErr(err)
 }
 
 func (s *Store) RequestCancel(ctx context.Context, tenant core.TenantID, id core.RunID) error {
 	tag, err := s.pool.Exec(ctx, `UPDATE runs SET cancel_requested=true WHERE run_id=$1 AND tenant_id=$2`, string(id), string(tenant))
-	if err != nil {
-		return mapErr(err)
-	}
-	if tag.RowsAffected() == 0 {
-		return core.ErrNotFound
-	}
-	return nil
-}
-
-func (s *Store) UpdateRun(ctx context.Context, r store.Run) error {
-	limits, _ := json.Marshal(r.Limits)
-	usage, _ := json.Marshal(r.Usage)
-	tag, err := s.pool.Exec(ctx, `
-		UPDATE runs SET status=$3, limits=$4, usage_totals=$5, failure_reason=$6,
-		                workflow=$7, input=$8, output=$9,
-		                started_at=$10, ended_at=$11, updated_at=now()
-		WHERE run_id=$1 AND tenant_id=$2`,
-		string(r.ID), string(r.TenantID), string(r.Status), limits, usage,
-		r.FailureReason, nullableJSON(r.Workflow), nullableJSON(s.Sealer.json("runs.input", r.Input)), nullableJSON(s.Sealer.json("runs.output", r.Output)),
-		nullableTime(r.StartedAt), nullableTime(r.EndedAt),
-	)
-	if err != nil {
-		return mapErr(err)
-	}
-	if tag.RowsAffected() == 0 {
-		return core.ErrNotFound
-	}
-	return nil
-}
-
-func (s *Store) UpdateRunStatus(ctx context.Context, tenant core.TenantID, id core.RunID, status core.RunStatus, reason string) error {
-	tag, err := s.pool.Exec(ctx, `
-		UPDATE runs SET status=$3, failure_reason=$4,
-		                started_at=CASE WHEN $3='running' THEN coalesce(started_at, now()) ELSE started_at END,
-		                updated_at=now()
-		WHERE run_id=$1 AND tenant_id=$2`,
-		string(id), string(tenant), string(status), reason)
-	if err != nil {
-		return mapErr(err)
-	}
-	if tag.RowsAffected() == 0 {
-		return core.ErrNotFound
-	}
-	return nil
-}
-
-func (s *Store) UpdateRunUsage(ctx context.Context, tenant core.TenantID, id core.RunID, usage core.Usage) error {
-	raw, _ := json.Marshal(usage)
-	tag, err := s.pool.Exec(ctx, `UPDATE runs SET usage_totals=$3, updated_at=now() WHERE run_id=$1 AND tenant_id=$2`,
-		string(id), string(tenant), raw)
 	if err != nil {
 		return mapErr(err)
 	}
@@ -176,7 +148,7 @@ func (s *Store) ListUnfinishedRuns(ctx context.Context) ([]store.Run, error) {
 func (s *Store) queryRuns(ctx context.Context, where string, args ...any) ([]store.Run, error) {
 	rows, err := s.pool.Query(ctx, `
 		SELECT run_id, tenant_id, session_id, parent_run_id, status, limits, usage_totals,
-		       failure_reason, idempotency_key, workflow, input, output,
+		       failure_reason, idempotency_key, workflow, agents, input, output,
 		       queued_at, started_at, ended_at, started_by, owner, lease_until, cancel_requested
 		FROM runs `+where+` ORDER BY queued_at`, args...)
 	if err != nil {
@@ -205,7 +177,7 @@ func (s *Store) queryRuns(ctx context.Context, where string, args ...any) ([]sto
 func (s *Store) FindByIdempotency(ctx context.Context, tenant core.TenantID, key string) (store.Run, error) {
 	row := s.pool.QueryRow(ctx, `
 		SELECT run_id, tenant_id, session_id, parent_run_id, status, limits, usage_totals,
-		       failure_reason, idempotency_key, workflow, input, output,
+		       failure_reason, idempotency_key, workflow, agents, input, output,
 		       queued_at, started_at, ended_at, started_by, owner, lease_until, cancel_requested
 		FROM runs WHERE tenant_id=$1 AND idempotency_key=$2`, string(tenant), key)
 	return s.scanRun(row)
@@ -218,6 +190,7 @@ func (s *Store) scanRun(row rowScanner) (store.Run, error) {
 		parent, idem         *string
 		limits, usage        []byte
 		workflow, in, output []byte
+		agents               []byte
 		started, ended       *time.Time
 		status               string
 		startedBy            *string
@@ -225,7 +198,7 @@ func (s *Store) scanRun(row rowScanner) (store.Run, error) {
 		leaseUntil           *time.Time
 	)
 	if err := row.Scan(&rid, &tid, &sid, &parent, &status, &limits, &usage,
-		&out.FailureReason, &idem, &workflow, &in, &output,
+		&out.FailureReason, &idem, &workflow, &agents, &in, &output,
 		&out.QueuedAt, &started, &ended, &startedBy, &owner, &leaseUntil, &out.CancelRequested); err != nil {
 		return store.Run{}, mapErr(err)
 	}
@@ -260,7 +233,7 @@ func (s *Store) scanRun(row rowScanner) (store.Run, error) {
 	if len(usage) > 0 {
 		_ = json.Unmarshal(usage, &out.Usage)
 	}
-	out.Workflow = workflow
+	out.Workflow, out.Agents = workflow, agents
 	var err error
 	if out.Input, err = s.Sealer.openJSON("runs.input", in); err != nil {
 		return store.Run{}, err

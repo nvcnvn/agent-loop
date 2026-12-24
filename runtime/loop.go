@@ -22,30 +22,23 @@ const (
 
 // onLoop records a detected loop, with detail, and answers it as LoopResponse
 // says; nil lets the run carry on, with what the detector saw under key forgotten.
-func (o *Orchestrator) onLoop(ctx context.Context, tenant core.TenantID, session core.SessionID, runID core.RunID, taskID core.TaskID, key string, detail map[string]any, err error) error {
+func (o *Orchestrator) onLoop(ctx context.Context, at scope, key string, detail map[string]any, err error) error {
 	response := cmp.Or(o.LoopResponse, LoopFail)
-	o.emit(ctx, core.Event{
-		TenantID:   tenant,
-		SessionID:  session,
-		RunID:      runID,
-		TaskID:     taskID,
-		Type:       core.EvSystem,
-		Visibility: core.VisibilityAudit,
-		Payload:    mustJSON(withFields(detail, map[string]any{"event": "loop_detected", "error": err.Error(), "response": response})),
-	})
+	_ = o.emit(ctx, at.event(core.EvSystem, core.VisibilityAudit,
+		withFields(detail, map[string]any{"event": "loop_detected", "error": err.Error(), "response": response})))
 	switch response {
 	case LoopPause:
 		return fmt.Errorf("%w: %w", errPaused, err)
 	case LoopApprove:
 		subject := withFields(detail, map[string]any{"gate": "loop", "error": err.Error()})
-		approval, aerr := o.awaitApproval(ctx, tenant, session, runID, taskID, core.StepID(core.NewID()), "runaway loop detected", subject, mustJSON(subject))
+		approval, aerr := o.awaitApproval(ctx, at.at(core.StepID(core.NewID())), "runaway loop detected", subject, mustJSON(subject))
 		if aerr != nil {
 			return aerr
 		}
 		if approval.Status != "approved" {
 			return fmt.Errorf("%w; carrying on was not approved (%s)", err, approval.Status)
 		}
-		o.LoopDet.Clear(runID, key)
+		o.LoopDet.Clear(at.run, key)
 		return nil
 	}
 	return err

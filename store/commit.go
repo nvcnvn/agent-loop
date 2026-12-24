@@ -1,0 +1,74 @@
+package store
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+
+	"github.com/nvcnvn/agent-loop/core"
+)
+
+// ErrClaimLost is returned for a write of a process whose claim of the run another claim or a release ended.
+var ErrClaimLost = errors.New("run is no longer claimed by this process")
+
+// FirstToken is the token of the claim CreateRun makes for a run with an Owner.
+const FirstToken int64 = 1
+
+// Claim is a process's hold on a run. Every claim of a run has a higher Token
+// than the one before it, so Commit can refuse the writes of an earlier one.
+type Claim struct {
+	Token int64
+	// Stalls counts how often the run began running since it last got anywhere (see Change.Advances).
+	Stalls int
+}
+
+// RunUpdate changes a run; zero fields leave it as it is.
+type RunUpdate struct {
+	// Status replaces the status and the failure reason: running sets StartedAt
+	// when it is unset and counts a stall, and a terminal status sets EndedAt, which others clear.
+	Status core.RunStatus
+	Reason string
+	Usage  *core.Usage
+	Output json.RawMessage
+	// Release ends the claim.
+	Release bool
+}
+
+// Change is everything one step of a run stores. IDs left empty are filled in.
+type Change struct {
+	TenantID core.TenantID
+	// RunID is the run Run changes and Token guards; both may be empty for a
+	// change that belongs to no run.
+	RunID core.RunID
+	// Token is the writer's claim of the run, and the change fails with
+	// ErrClaimLost when it is no longer the latest. Zero is not checked: it is
+	// for writers that do not execute the run.
+	Token int64
+
+	// Create is a new run, whose ID must be RunID.
+	Create *Run
+	Run    RunUpdate
+	// Tasks are created or, when they exist, get this status, output and error.
+	Tasks     []Task
+	Messages  []MessageProjection
+	Approvals []Approval
+	Artifacts []Artifact
+	Events    []core.Event
+}
+
+// Advances reports whether the change stores the result of a model or tool
+// call, or the run ends, waits or is handed over with it.
+func (c Change) Advances() bool {
+	for _, ev := range c.Events {
+		if ev.Type == core.EvModelCompleted || ev.Type == core.EvToolCompleted {
+			return true
+		}
+	}
+	return c.Run.Release || c.Run.Status != "" && c.Run.Status != core.RunRunning
+}
+
+// Committer stores all of a change or, on any error, none of it.
+type Committer interface {
+	// Commit returns the change's events as stored.
+	Commit(ctx context.Context, c Change) ([]core.Event, error)
+}

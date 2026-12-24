@@ -148,7 +148,8 @@ Requirements:
 ### 5.4 Resumability and Replay
 
 The framework must:
-- [x] Resume interrupted, failed and timed-out runs (`Orchestrator.Resume`, `POST /v1/runs/{rid}/resume`).
+- [x] Resume interrupted, failed and timed-out runs (`Orchestrator.Resume`, `POST /v1/runs/{rid}/resume`)
+  after the last stored step, without repeating a side effect.
 - [x] Retry failed steps safely: a tool call that failed transiently or timed out is retried only when
   the tool is idempotent, or conditionally so with the step's idempotency key; model calls are
   retried by `model.WithRetry`.
@@ -360,7 +361,8 @@ Operational requirements:
 - [x] In-process state for finished runs is released; `Wait` answers finished runs from the store.
 - [x] Run ownership by lease, so several API replicas can share one database: a process holds each run
   it executes by a renewed lease, other processes take a run over once its lease passes, and cancel
-  it through the store. Reply deltas reach only the SSE streams of the process executing the run.
+  it through the store. A process that lost a run can no longer write to it, and a run that keeps
+  stopping its processes fails. Reply deltas reach only the SSE streams of the process executing the run.
 - [x] Deployment configuration for agents and workflow templates from a file (`-config`).
 - [x] Deployment configuration for tools, policy, and limits from file or environment (`-config` or
   `AGENT_LOOP_CONFIG`, with `${VAR}` from the environment).
@@ -500,9 +502,10 @@ The product vision is met when the framework can:
 - Concurrent tool groups are inferred by the scheduler from each tool's concurrency class, not
   declared in the workflow.
 
-- Resuming a run reuses the outputs of its completed agent tasks and reruns an interrupted task from
-  its start, so steps need no stored records. The interrupted attempt stays in the run's usage, and
-  the resumed run gets a fresh `MaxRuntime`.
+- Every step of a run is one transaction, fenced by the claim of the process executing it. Resuming
+  continues each unfinished task after its last stored step, with the agents the run started with and
+  a fresh `MaxRuntime`. A tool call that was cut off runs again only if its tool allows it; otherwise
+  the model is told that the outcome is unknown.
 
 - Artifacts: stored inline in PostgreSQL, and refused above `max_artifact_bytes` (10 MiB by default).
 

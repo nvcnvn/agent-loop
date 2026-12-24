@@ -2,11 +2,14 @@ package runtime
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"os"
 	"sync"
 	"time"
 
 	"github.com/nvcnvn/agent-loop/core"
+	"github.com/nvcnvn/agent-loop/store"
 )
 
 // keepLease renews the run's lease every third of Lease until stopped. It
@@ -29,23 +32,23 @@ func (o *Orchestrator) keepLease(runID core.RunID, st *runState) (stop func()) {
 			}
 			attempt := time.Now()
 			ctx, cancel := context.WithTimeout(context.Background(), every)
-			held, err := o.Store.RenewLeases(ctx, o.Owner, []core.RunID{runID}, o.Lease)
+			cancelRequested, err := o.Store.RenewClaim(ctx, runID, st.token, o.Lease)
 			cancel()
-			if err != nil {
+			switch {
+			case errors.Is(err, store.ErrClaimLost):
+				st.cancel(err)
+				return
+			case err != nil:
 				o.logErr(context.Background(), "renew run lease", err, "run_id", runID)
 				if time.Since(renewed) >= o.Lease {
-					st.cancel(errLeaseLost)
+					st.cancel(fmt.Errorf("%w: no renewal for %s: %w", store.ErrClaimLost, o.Lease, err))
 					return
 				}
-				continue
-			}
-			renewed = attempt
-			switch cancelRequested, ok := held[runID]; {
-			case !ok:
-				st.cancel(errLeaseLost)
-				return
-			case cancelRequested:
-				st.cancel(nil)
+			default:
+				renewed = attempt
+				if cancelRequested {
+					st.cancel(nil)
+				}
 			}
 		}
 	})
@@ -55,21 +58,19 @@ func (o *Orchestrator) keepLease(runID core.RunID, st *runState) (stop func()) {
 	}
 }
 
-// stillLeased stops renewing the run's lease and reports whether this process
-// still holds it, checking the store once more so a run taken over since the
-// last renewal writes no final status. Writes before that are not fenced.
-func (o *Orchestrator) stillLeased(runID core.RunID, stopLease func(), lost func() bool) bool {
-	stopLease()
-	if lost() {
-		return false
+// interrupted reports whether ctx ended because this process stops executing
+// the run, which another execution then continues, rather than the run ending.
+func interrupted(ctx context.Context) bool {
+	cause := context.Cause(ctx)
+	return errors.Is(cause, errShutdown) || errors.Is(cause, store.ErrClaimLost) || errors.Is(cause, errStore)
+}
+
+// giveUp releases a run this process claimed and does not execute after all.
+func (o *Orchestrator) giveUp(ctx context.Context, tenant core.TenantID, runID core.RunID, token int64) {
+	_, err := o.Store.Commit(context.WithoutCancel(ctx), store.Change{TenantID: tenant, RunID: runID, Token: token, Run: store.RunUpdate{Release: true}})
+	if !errors.Is(err, store.ErrClaimLost) {
+		o.logErr(ctx, "release run", err, "run_id", runID)
 	}
-	held, err := o.Store.RenewLeases(context.Background(), o.Owner, []core.RunID{runID}, o.Lease)
-	if err != nil {
-		o.logErr(context.Background(), "renew run lease", err, "run_id", runID)
-		return true
-	}
-	_, ok := held[runID]
-	return ok
 }
 
 func hostname() string {

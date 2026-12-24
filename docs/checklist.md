@@ -9,8 +9,8 @@ concurrency**, **PostgreSQL for everything it can do**.
 
 The shape is right. Agents called as tools (`delegate`), a small stage graph stored as data, an
 append-only event log and leases in Postgres are where other projects arrived after trying more
-complicated designs. The gaps are in what happens when a process stops, when a run waits for a
-person, and when someone wants to change a run that is already going.
+complicated designs. The gaps are in what happens when a run waits for a person, and when someone
+wants to change a run that is already going.
 
 | Project | What it teaches |
 | --- | --- |
@@ -29,33 +29,7 @@ Do the groups in order; each relies on the ones before it. **Blocker** marks wha
 a production deployment. *Tested* means a throwaway test showed the behaviour; *read* means it was
 found in the code. Sizes: S under a day of a person's work, M a few days, L a week or more.
 
-### 1. A restart never loses or repeats work
-
-- [ ] **Blocker: stop when an event cannot be stored** (S, tested). `appendEvent` logs a failed write
-  and carries on: a run whose tool results were never stored still ended `succeeded`. A failed write
-  must stop the run, and `tool_call_started` must be stored before the tool runs.
-- [ ] **Blocker: fence every write of a run by its lease** (M, read). Only the final status is checked,
-  so a stalled process can keep writing after another took its run over. Give each claim a new token
-  and check it in the transaction of each event, task, message, artifact, approval and usage write.
-- [ ] **Blocker: resume inside a task** (L, tested). An interrupted task starts again from its first
-  model call, so an ordinary restart ran a refund tool twice. Rebuild the conversation from the stored
-  model responses and tool results and continue after the last step that finished; compacted tasks
-  continue from their summary.
-- [ ] **Blocker: settle tool calls that were cut off** (M, tested). The repeated refund had a new
-  idempotency key, so the payment service could not recognise it. On resume, a call that started and
-  has no result runs again with its recorded key if the tool is idempotent or conditionally so;
-  otherwise the model gets "interrupted, outcome unknown".
-- [ ] Store what belongs together in one transaction (M, read). A finished task is four separate writes
-  (event, message, task, event), and a run's status and its event are two; a crash between them
-  repeats a message or leaves a status no event explains.
-- [ ] Stop a run that keeps killing its process (S, read). Each takeover starts a new
-  task, so only the sub-agent budget (16 by default) ends it, one dead process at a time; resuming
-  inside a task removes even that. Count takeovers without progress, not counting graceful shutdowns,
-  and fail the run at 5.
-- [ ] Resume with the agents the run started with (S, read). The workflow is stored with the run but the
-  agent definitions are not, so editing an agent changes runs already going.
-
-### 2. Waiting for a person costs nothing
+### 1. Waiting for a person costs nothing
 
 - [ ] **Blocker: keep approvals and questions across a restart** (M, tested). A restart, even a graceful
   one, cancels them: the person's approval is refused with a conflict and they are asked again.
@@ -66,7 +40,7 @@ found in the code. Sizes: S under a day of a person's work, M a few days, L a we
 - [ ] Ask for all the approvals of one model reply at once (S, tested). Two gated calls are asked one
   after the other, and calls that need no approval wait for them too.
 
-### 3. Postgres is the queue
+### 2. Postgres is the queue
 
 - [ ] Let any process take the next run (L, tested). Queues are in each process's memory: one replica
   refused a run as overloaded while another was idle. Queue on the `runs` table and claim with
@@ -81,7 +55,7 @@ found in the code. Sizes: S under a day of a person's work, M a few days, L a we
 - [ ] Ping the `LISTEN` connection, with a timeout (S, read). If it goes silent without an error, events
   and approvals arrive only through the 5-second recheck and nothing reports it.
 
-### 4. Steer a run that is going
+### 3. Steer a run that is going
 
 - [ ] Deliver a message to a running run (M, tested). "STOP, wrong customer", posted while a run waited
   for approval, was stored but the model never saw it. Store it as input of the run and add it at the
@@ -98,7 +72,7 @@ found in the code. Sizes: S under a day of a person's work, M a few days, L a we
 - [ ] Say what a second run in a busy session does (S, read). Today both run at once and neither sees
   the other. Add `on_active`: `parallel` (as now, the default), `enqueue`, `reject` or `interrupt`.
 
-### 5. Less to write and less to read
+### 4. Less to write and less to read
 
 - [ ] Typed tools (M, read). A tool needs hand-written JSON Schema and decodes its own JSON. Add
   `tool.New(name, description, func(ctx, In) (Out, error))`, deriving both schemas from the types; keep
@@ -115,7 +89,7 @@ found in the code. Sizes: S under a day of a person's work, M a few days, L a we
   lists interfaces such as `Scheduler`, and the README and `04` still tell the project's history.
   Describe only what exists.
 
-### 6. Know that it works
+### 5. Know that it works
 
 - [ ] A small `eval` command (M). Run recorded cases several times against a live model, check the end
   state in code, and report success, tokens, cost and time for two configurations side by side, one of

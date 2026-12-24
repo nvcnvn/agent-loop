@@ -22,16 +22,18 @@ type flakyLeases struct {
 	releaseDelay time.Duration
 }
 
-func (f *flakyLeases) ReleaseRun(ctx context.Context, id core.RunID, owner string) error {
-	time.Sleep(f.releaseDelay)
-	return f.Store.ReleaseRun(ctx, id, owner)
+func (f *flakyLeases) Commit(ctx context.Context, c store.Change) ([]core.Event, error) {
+	if c.Run.Release {
+		time.Sleep(f.releaseDelay)
+	}
+	return f.Store.Commit(ctx, c)
 }
 
-func (f *flakyLeases) RenewLeases(ctx context.Context, owner string, runs []core.RunID, lease time.Duration) (map[core.RunID]bool, error) {
+func (f *flakyLeases) RenewClaim(ctx context.Context, id core.RunID, token int64, lease time.Duration) (bool, error) {
 	if f.broken.Load() {
-		return nil, errors.New("database unreachable")
+		return false, errors.New("database unreachable")
 	}
-	return f.Store.RenewLeases(ctx, owner, runs, lease)
+	return f.Store.RenewClaim(ctx, id, token, lease)
 }
 
 // process is one of several orchestrators sharing a store, as API replicas do.

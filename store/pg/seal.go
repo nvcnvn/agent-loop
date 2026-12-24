@@ -108,7 +108,11 @@ func (s *Sealer) openText(column, v string) (string, error) {
 }
 
 func (s *Sealer) json(column string, raw []byte) []byte {
-	if len(raw) == 0 || s == nil && !bytes.HasPrefix(raw, []byte(`"`+sealedMark)) {
+	if len(raw) == 0 {
+		return raw
+	}
+	raw = bytes.ToValidUTF8(raw, []byte("\uFFFD"))
+	if s == nil && !bytes.HasPrefix(raw, []byte(`"`+sealedMark)) {
 		return raw
 	}
 	stored := plainPrefix + string(raw)
