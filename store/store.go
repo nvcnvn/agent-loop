@@ -173,7 +173,7 @@ type Artifact struct {
 // atomically so that even concurrent appends produce a strict total order.
 type EventStore interface {
 	Append(ctx context.Context, events []core.Event) ([]core.Event, error)
-	ListRunEvents(ctx context.Context, tenant core.TenantID, run core.RunID, afterSeq int64, limit int) ([]core.Event, error)
+	ListRunEvents(ctx context.Context, tenant core.TenantID, run core.RunID, afterSeq int64, limit int, types ...string) ([]core.Event, error)
 	ListSessionEvents(ctx context.Context, tenant core.TenantID, session core.SessionID, afterSeq int64, limit int) ([]core.Event, error)
 	Subscribe(ctx context.Context, run core.RunID, afterSeq int64) (<-chan core.Event, func())
 }

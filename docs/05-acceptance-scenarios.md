@@ -26,6 +26,10 @@
 8. An agent asks a question and the next human message continues its run; an unanswered question
    expires back to the agent (`TestAskHumanContinuesWithTheNextMessage`,
    `TestUnansweredQuestionGoesBackToTheAgent`).
+9. A message to a run that is going reaches its agents before their next model call and before an
+   answer counts, once, whatever process executes the run (`TestAgentHearsMessagesWhileItWorks`,
+   `TestMessageWhileWaitingForApprovalIsHeardAfterwards`,
+   `TestMessageToAQueuedRunIsHeardOnceAndByLaterRunsAsHistory`).
 
 ## Sequential Multi-Agent Workflow
 

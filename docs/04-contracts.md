@@ -62,6 +62,13 @@ Messages: `POST /v1/sessions/{sid}/messages` with `{"role", "content"}` stores a
 the caller (`human_message_created`) and answers 201 `{"event"}`. If a run of the session is waiting
 on an agent's question (`ask_human`, §4), the oldest such question (by creation time) takes the
 message as its answer, and the response adds `answered_run_id` and `answered_approval_id`.
+Otherwise the message goes to the session's unfinished run, the one started last, and the response
+adds `told_run_id`. Every agent of that run, sub-agents and those of later stages included, reads
+it before its next model call, or, if it is about to finish, instead of finishing, and then has all
+its `max_tool_loops` again. A message never decides an approval: a run that waits for one reads the
+message once somebody decided. With no run going, or when none of its agents works anymore, the
+message is history for the next run. `"run_id"` names the run the message is for; one that is not in
+the session answers 404, and one that has ended 409.
 
 With `"run": {"workflow" | "template", "input", "limits", "idempotency_key"}` (or an
 `Idempotency-Key` header) the message instead starts a run in the session, as its input `message`

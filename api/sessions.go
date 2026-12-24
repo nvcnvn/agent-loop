@@ -10,6 +10,8 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/google/uuid"
+
 	"github.com/nvcnvn/agent-loop/core"
 	"github.com/nvcnvn/agent-loop/runtime"
 	"github.com/nvcnvn/agent-loop/store"
@@ -29,6 +31,8 @@ type createSessionResp struct {
 type postMessageReq struct {
 	Role    string `json:"role"`
 	Content string `json:"content"`
+	// RunID is the run of the session the message is for; when empty the runtime picks it.
+	RunID core.RunID `json:"run_id,omitempty"`
 	// Run, when set, starts a run in the session with the message as input "message".
 	Run *struct {
 		IdempotencyKey string            `json:"idempotency_key,omitempty"`
@@ -121,6 +125,10 @@ func (s *Server) postMessage(w http.ResponseWriter, r *http.Request) {
 	if !s.allowSession(w, r, sid, needWrite) {
 		return
 	}
+	if req.RunID != "" && (req.Run != nil || uuid.Validate(string(req.RunID)) != nil) {
+		writeErr(w, http.StatusBadRequest, "validation_error", "run_id must be a run of the session, and not with run")
+		return
+	}
 	var run *runtime.StartRunInput
 	if req.Run != nil {
 		if len(req.Run.Workflow.Stages) == 0 && req.Run.Template == "" {
@@ -132,7 +140,13 @@ func (s *Server) postMessage(w http.ResponseWriter, r *http.Request) {
 			Workflow:       req.Run.Workflow, Template: req.Run.Template, Input: req.Run.Input, Limits: req.Run.Limits,
 		}
 	}
-	posted, err := s.Orch.PostMessage(r.Context(), tenant, sid, principalOf(r), req.Role, req.Content, run)
+	posted, err := s.Orch.PostMessage(r.Context(), runtime.HumanMessage{
+		Tenant: tenant, Session: sid, By: principalOf(r), Role: req.Role, Content: req.Content, To: req.RunID, Run: run,
+	})
+	if req.RunID != "" && errors.Is(err, core.ErrNotFound) {
+		writeNotFound(w)
+		return
+	}
 	if err != nil && posted.Event.ID == "" {
 		writeRunErr(w, err)
 		return
@@ -140,6 +154,9 @@ func (s *Server) postMessage(w http.ResponseWriter, r *http.Request) {
 	resp := map[string]any{"event": posted.Event}
 	if posted.Answered != "" {
 		resp["answered_run_id"], resp["answered_approval_id"] = posted.Answered, posted.Approval
+	}
+	if posted.Told != "" {
+		resp["told_run_id"] = posted.Told
 	}
 	if posted.RunID != "" {
 		resp["run_id"] = posted.RunID

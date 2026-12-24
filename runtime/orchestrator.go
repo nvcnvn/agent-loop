@@ -143,6 +143,8 @@ type Orchestrator struct {
 	deltas   deltaHub
 	// replayTools answers built-in questions during re-execution.
 	replayTools tool.Executor
+	// replayWords answers what people wrote to the run during re-execution.
+	replayWords *wordsReplay
 	// skipApprovals runs tool calls and passes the cost threshold without
 	// approval, for re-execution, whose recorded results already reflect each decision.
 	skipApprovals bool

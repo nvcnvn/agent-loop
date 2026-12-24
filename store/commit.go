@@ -40,6 +40,8 @@ type RunUpdate struct {
 	// WhileOpen makes the change fail with core.ErrConflict once one of these
 	// approvals is resolved or the cancellation of the run is requested.
 	WhileOpen []core.ApprovalID
+	// WhileUnfinished makes the change fail with core.ErrConflict once the run has ended.
+	WhileUnfinished bool
 }
 
 // Never is a WakeAt that does not come.

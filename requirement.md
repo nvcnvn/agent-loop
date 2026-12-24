@@ -105,8 +105,8 @@ Chat-style sessions require:
 - [x] Runs pass the session's prior messages to the model: the latest history summary, then human
   messages and earlier runs' agent answers written after it, the last `Orchestrator.MaxHistoryMessages`
   of them, between the instructions and the prompt.
-- [x] Posting a human message can start a run (with the message as input) or continue one whose
-  agent asked a question with `ask_human`.
+- [x] Posting a human message can start a run (with the message as input), continue one whose
+  agent asked a question with `ask_human`, or reach the agents of one that is going.
 
 ### 5.2 Message Model
 

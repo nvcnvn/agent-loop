@@ -311,8 +311,9 @@ func (o *Orchestrator) agentLoop(ctx context.Context, runID core.RunID, in Start
 	loops := 0
 	var reply *model.ChatResponse // stored but not acted on, or not completely
 	var calls []*callProgress
+	var read int64 // the sequence of the last message to the run that messages holds
 	if prior != nil && prior.messages != nil {
-		messages, reply, calls, loops = prior.messages, prior.reply, prior.calls, prior.replies
+		messages, reply, calls, loops, read = prior.messages, prior.reply, prior.calls, prior.replies, prior.heard
 		loopStart = afterPrompt(messages, spec.prompt)
 		if reply != nil {
 			loops--
@@ -405,26 +406,42 @@ func (o *Orchestrator) agentLoop(ctx context.Context, runID core.RunID, in Start
 		}
 	}
 
-	for ; loops <= agent.MaxToolLoops; loops++ {
-		last, tools := loops == agent.MaxToolLoops, toolSpecs
-		if last && reply == nil {
-			switch end := messages[len(messages)-1]; {
-			case end.Role == model.RoleTool:
-				messages = append(messages, model.Message{Role: model.RoleUser, Content: answerNow})
-			case end.Content != answerNow: // the calls went into answers that did not match the schema
-				return "", exceededLoops(agent)
-			}
-			tools = nil
+	// hear adds what people wrote to the run meanwhile, after which the agent has all its tool loops again.
+	hear := func() (bool, error) {
+		h, err := o.hear(ctx, at, messages, read)
+		if err != nil || len(h.turns) == 0 {
+			return false, err
 		}
+		if messages[len(messages)-1].Content == answerNow {
+			messages = messages[:len(messages)-1]
+		}
+		messages, read, loops = append(messages, h.turns...), h.through, 0
+		return true, nil
+	}
+	for ; loops <= agent.MaxToolLoops; loops++ {
 		if err := o.betweenSteps(ctx, runID); err != nil {
 			return "", err
 		}
+		last := loops == agent.MaxToolLoops
 		if reply == nil {
 			var err error
 			if messages, err = o.compactTask(ctx, in, runID, taskID, spec.prompt, messages, loopStart); err != nil {
 				return "", fmt.Errorf("compact task: %w", err)
 			}
-			answer, err := o.modelCall(ctx, at, agent, "", model.ChatRequest{
+			if _, err := hear(); err != nil {
+				return "", err
+			}
+			tools := toolSpecs
+			if last = loops == agent.MaxToolLoops; last {
+				switch end := messages[len(messages)-1]; {
+				case end.Role == model.RoleTool:
+					messages = append(messages, model.Message{Role: model.RoleUser, Content: answerNow})
+				case end.Content != answerNow: // the calls went into answers that did not match the schema
+					return "", exceededLoops(agent)
+				}
+				tools = nil
+			}
+			answer, err := o.modelCall(ctx, at, agent, "", read, model.ChatRequest{
 				Messages:       messages,
 				Tools:          tools,
 				ResponseSchema: spec.rawSchema,
@@ -467,6 +484,12 @@ func (o *Orchestrator) agentLoop(ctx context.Context, runID core.RunID, in Start
 				})
 				continue
 			}
+		}
+		if more, err := hear(); err != nil {
+			return "", err
+		} else if more {
+			loops = -1
+			continue
 		}
 		return content, o.completeTask(ctx, at, agent.Name, content, last)
 	}

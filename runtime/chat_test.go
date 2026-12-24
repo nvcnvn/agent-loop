@@ -22,7 +22,7 @@ func TestAskHumanContinuesWithTheNextMessage(t *testing.T) {
 	orch, s, sid := setup(t, []runtime.Agent{{Name: "agent", Model: "m", Provider: prov, AskHuman: true}})
 	ctx, cancel := waitCtx()
 	defer cancel()
-	if posted, err := orch.PostMessage(ctx, core.DefaultTenant, sid, core.DefaultPrincipal, "user", "hello", nil); err != nil || posted.Answered != "" {
+	if posted, err := orch.PostMessage(ctx, wrote(sid, "hello")); err != nil || posted.Answered != "" {
 		t.Fatalf("a message with no question open: %+v %v", posted, err)
 	}
 	runID, err := orch.StartRun(ctx, runtime.StartRunInput{SessionID: sid, Workflow: oneStage("agent")})
@@ -30,7 +30,7 @@ func TestAskHumanContinuesWithTheNextMessage(t *testing.T) {
 		t.Fatal(err)
 	}
 	awaitApprovalRequest(t, s, runID)
-	posted, err := orch.PostMessage(ctx, core.DefaultTenant, sid, core.DefaultPrincipal, "user", "Hue, please", nil)
+	posted, err := orch.PostMessage(ctx, wrote(sid, "Hue, please"))
 	if err != nil || posted.Answered != runID || posted.Event.ActorID != core.DefaultPrincipal {
 		t.Fatalf("posted=%+v err=%v", posted, err)
 	}
@@ -120,7 +120,7 @@ func TestConcurrentMessagesAnswerEveryQuestion(t *testing.T) {
 	answered := make(chan core.RunID, 2)
 	for _, text := range []string{"Hue", "Hanoi"} {
 		wg.Go(func() {
-			posted, err := orch.PostMessage(ctx, core.DefaultTenant, sid, core.DefaultPrincipal, "user", text, nil)
+			posted, err := orch.PostMessage(ctx, wrote(sid, text))
 			if err != nil {
 				t.Error(err)
 			}
@@ -150,7 +150,7 @@ func TestReExecuteARunThatAsked(t *testing.T) {
 		t.Fatal(err)
 	}
 	openQuestions(t, s, 1)
-	if _, err := orch.PostMessage(ctx, core.DefaultTenant, sid, core.DefaultPrincipal, "user", "Hue", nil); err != nil {
+	if _, err := orch.PostMessage(ctx, wrote(sid, "Hue")); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := orch.Wait(ctx, core.DefaultTenant, runID); err != nil {
@@ -223,4 +223,8 @@ func FuzzAskHumanArguments(f *testing.F) {
 			t.Fatalf("input %q payload %q: %+v %v", input, payload, res, err)
 		}
 	})
+}
+
+func wrote(sid core.SessionID, words string) runtime.HumanMessage {
+	return runtime.HumanMessage{Tenant: core.DefaultTenant, Session: sid, By: core.DefaultPrincipal, Role: "user", Content: words}
 }

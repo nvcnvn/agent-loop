@@ -229,8 +229,8 @@
       },
       "post": {
         "operationId": "postMessage",
-        "summary": "Post a human message, answering an agent's question or starting a run",
-        "description": "Without `run`, the message answers the oldest open `ask_human` question of the session's runs, if any. With `run` (or an `Idempotency-Key` header) it starts a run with the message as input `message`; an invalid run answers 400 and posts nothing, and a reused idempotency key answers 201 with `replayed` and posts nothing.",
+        "summary": "Post a human message to the agents of a run, or to start one",
+        "description": "Without `run`, the message answers the oldest open `ask_human` question of the session's runs. If none is open, the agents of the session's unfinished run (the one started last) read it before their next model call. `run_id` names the run it is for: 404 when it is not in the session, 409 when it has ended. With `run` (or an `Idempotency-Key` header) it starts a run with the message as input `message`; an invalid run answers 400 and posts nothing, and a reused idempotency key answers 201 with `replayed` and posts nothing.",
         "x-stability": "stable",
         "parameters": [{"$ref": "#/components/parameters/IdempotencyKey"}],
         "requestBody": {"required": true, "content": {"application/json": {"schema": {
@@ -238,6 +238,7 @@
           "properties": {
             "role": {"type": "string"},
             "content": {"type": "string"},
+            "run_id": {"$ref": "#/components/schemas/ID"},
             "run": {
               "type": "object",
               "description": "Needs `workflow.stages` or `template`.",
@@ -258,6 +259,7 @@
               "event": {"$ref": "#/components/schemas/Event", "description": "The `human_message_created` event; absent when `replayed`."},
               "answered_run_id": {"$ref": "#/components/schemas/ID"},
               "answered_approval_id": {"$ref": "#/components/schemas/ID"},
+              "told_run_id": {"$ref": "#/components/schemas/ID"},
               "run_id": {"$ref": "#/components/schemas/ID"},
               "replayed": {"const": true},
               "run_error": {"$ref": "#/components/schemas/Error", "description": "The run could not start once the message was stored."}

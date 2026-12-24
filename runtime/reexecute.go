@@ -38,7 +38,7 @@ func (o *Orchestrator) ReExecute(ctx context.Context, tenant core.TenantID, runI
 	if err != nil {
 		return Result{}, err
 	}
-	replayer, tools, err := recordedOutputs(events)
+	replayer, tools, words, err := recordedOutputs(events)
 	if err != nil {
 		return Result{}, err
 	}
@@ -72,6 +72,7 @@ func (o *Orchestrator) ReExecute(ctx context.Context, tenant core.TenantID, runI
 	if err != nil {
 		return Result{}, err
 	}
+	c.replayWords = words
 	copyID, err := c.StartRun(ctx, in)
 	if err != nil {
 		return Result{}, err
@@ -79,8 +80,9 @@ func (o *Orchestrator) ReExecute(ctx context.Context, tenant core.TenantID, runI
 	return c.Wait(ctx, tenant, copyID)
 }
 
-// recordedOutputs collects the run's model exchanges and tool results.
-func recordedOutputs(events []core.Event) (*model.Replayer, *toolReplay, error) {
+// recordedOutputs collects the run's model exchanges, tool results and the messages it got.
+func recordedOutputs(events []core.Event) (*model.Replayer, *toolReplay, *wordsReplay, error) {
+	words := &wordsReplay{asked: map[string]bool{}}
 	requests := map[core.StepID]model.ChatRequest{}
 	inputs := map[core.StepID]string{}
 	results := map[core.StepID]toolResult{}
@@ -88,20 +90,23 @@ func recordedOutputs(events []core.Event) (*model.Replayer, *toolReplay, error) 
 	var exchanges []model.Exchange
 	for _, ev := range events {
 		switch ev.Type {
+		case core.EvHumanMessage:
+			words.said = append(words.said, ev)
 		case core.EvModelStarted:
 			var h struct {
 				Request *model.ChatRequest `json:"request"`
 			}
 			if err := json.Unmarshal(ev.HiddenPayload, &h); err != nil || h.Request == nil {
-				return nil, nil, fmt.Errorf("%w: model call %s has no stored request", ErrNotRecorded, ev.StepID)
+				return nil, nil, nil, fmt.Errorf("%w: model call %s has no stored request", ErrNotRecorded, ev.StepID)
 			}
 			requests[ev.StepID] = *h.Request
+			words.asked[string(mustJSON(h.Request.Messages))] = true
 		case core.EvModelCompleted:
 			var h struct {
 				Response *model.ChatResponse `json:"response"`
 			}
 			if err := json.Unmarshal(ev.HiddenPayload, &h); err != nil || h.Response == nil {
-				return nil, nil, fmt.Errorf("%w: model call %s has no stored response", ErrNotRecorded, ev.StepID)
+				return nil, nil, nil, fmt.Errorf("%w: model call %s has no stored response", ErrNotRecorded, ev.StepID)
 			}
 			exchanges = append(exchanges, model.Exchange{Request: requests[ev.StepID], Response: *h.Response})
 		case core.EvToolScheduled:
@@ -110,13 +115,13 @@ func recordedOutputs(events []core.Event) (*model.Replayer, *toolReplay, error) 
 				Input json.RawMessage `json:"input"`
 			}
 			if err := json.Unmarshal(ev.Payload, &p); err != nil {
-				return nil, nil, fmt.Errorf("tool call %s: %w", ev.StepID, err)
+				return nil, nil, nil, fmt.Errorf("tool call %s: %w", ev.StepID, err)
 			}
 			inputs[ev.StepID] = toolKey(p.Tool, p.Input)
 		case core.EvToolCompleted:
 			r, err := parseToolResult(ev.Payload)
 			if err != nil {
-				return nil, nil, fmt.Errorf("tool call %s: %w", ev.StepID, err)
+				return nil, nil, nil, fmt.Errorf("tool call %s: %w", ev.StepID, err)
 			}
 			// A call that was cut off and ran again has a second result, which is the one the model saw.
 			if _, again := results[ev.StepID]; !again {
@@ -132,7 +137,7 @@ func recordedOutputs(events []core.Event) (*model.Replayer, *toolReplay, error) 
 		}
 	}
 	replayer, err := model.NewReplayer(exchanges)
-	return replayer, tools, err
+	return replayer, tools, words, err
 }
 
 // toolReplay answers tool calls with recorded results, in recorded order per
@@ -220,6 +225,9 @@ func (o *Orchestrator) copyHistory(ctx context.Context, run store.Run) (core.Ses
 	}
 	msgs, err := o.Store.ListMessages(ctx, run.TenantID, run.SessionID)
 	if err != nil {
+		return "", err
+	}
+	if msgs, err = o.withoutWords(ctx, run.TenantID, run.ID, msgs); err != nil {
 		return "", err
 	}
 	copied := map[string]string{}

@@ -254,28 +254,24 @@ async function sendMessage(content) {
   const sid = sessionID(state.selectedSession);
   const message = content.trim();
   els.messageInput.value = "";
-  await api(`/v1/sessions/${sid}/messages`, {
-    method: "POST",
-    body: { role: "human", content: message },
-  });
-  await loadMessages();
-  if (!els.startRunToggle.checked) return;
-
-  const data = await api("/v1/runs", {
-    method: "POST",
-    body: {
-      session_id: sid,
+  const body = { role: "human", content: message };
+  if (els.startRunToggle.checked) {
+    body.run = {
       workflow: workflowFor(message),
-      input: { message },
       limits: {
         max_model_calls: 8,
         max_tool_calls: 8,
         max_concurrent: 2,
         max_runtime: 900000000000,
       },
-    },
-  });
-  const id = data.run_id || data.RunID;
+    };
+  }
+  const data = await api(`/v1/sessions/${sid}/messages`, { method: "POST", body });
+  await loadMessages();
+  if (data.run_error) throw new Error(data.run_error.message);
+  if (!data.run_id) return;
+
+  const id = data.run_id;
   state.activeRunID = id;
   els.cancelRun.disabled = false;
   setAgentStatus("Starting agent run", id.slice(0, 8));

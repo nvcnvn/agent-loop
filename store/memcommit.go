@@ -59,6 +59,8 @@ func (m *MemStore) checkChange(c Change) error {
 	} else if c.RunID != "" {
 		if r, ok := m.runs[c.RunID]; !ok || r.TenantID != c.TenantID {
 			return core.ErrNotFound
+		} else if c.Run.WhileUnfinished && r.Status.Terminal() {
+			return fmt.Errorf("run %s is %s: %w", c.RunID, r.Status, core.ErrConflict)
 		}
 	}
 	token := m.claims[c.RunID].Token

@@ -52,9 +52,13 @@ func (s *Store) insertRun(ctx context.Context, tx pgx.Tx, r store.Run) error {
 func lockRun(ctx context.Context, tx pgx.Tx, c store.Change) error {
 	var token int64
 	var canceling bool
-	if err := tx.QueryRow(ctx, `SELECT lease_token, cancel_requested FROM runs WHERE run_id=$1 AND tenant_id=$2 FOR NO KEY UPDATE`,
-		string(c.RunID), string(c.TenantID)).Scan(&token, &canceling); err != nil {
+	var status core.RunStatus
+	if err := tx.QueryRow(ctx, `SELECT lease_token, cancel_requested, status FROM runs WHERE run_id=$1 AND tenant_id=$2 FOR NO KEY UPDATE`,
+		string(c.RunID), string(c.TenantID)).Scan(&token, &canceling, &status); err != nil {
 		return mapErr(err)
+	}
+	if c.Run.WhileUnfinished && status.Terminal() {
+		return fmt.Errorf("run %s is %s: %w", c.RunID, status, core.ErrConflict)
 	}
 	if c.Token != 0 && c.Token != token {
 		return fmt.Errorf("run %s: %w", c.RunID, store.ErrClaimLost)

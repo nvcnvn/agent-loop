@@ -66,6 +66,9 @@ func (o *Orchestrator) sessionHistory(ctx context.Context, in StartRunInput, run
 	if err != nil {
 		return nil, err
 	}
+	if stored, err = o.withoutWords(ctx, in.TenantID, runID, stored); err != nil {
+		return nil, err
+	}
 	var last snapshot
 	var tail []store.MessageProjection
 	for _, m := range stored {
@@ -153,7 +156,7 @@ func (o *Orchestrator) compact(ctx context.Context, in StartRunInput, runID core
 		msgs = append(msgs, model.Message{Role: model.RoleSystem, Content: agent.Instructions})
 	}
 	msgs = append(msgs, model.Message{Role: model.RoleUser, Content: b.String()})
-	resp, err := o.modelCall(ctx, in.scope(runID, ""), agent, compactionPurpose, model.ChatRequest{Messages: msgs})
+	resp, err := o.modelCall(ctx, in.scope(runID, ""), agent, compactionPurpose, 0, model.ChatRequest{Messages: msgs})
 	if err != nil {
 		return prev, err
 	}
@@ -182,7 +185,7 @@ func (o *Orchestrator) compact(ctx context.Context, in StartRunInput, runID core
 }
 
 const taskSummaryPrompt = "Write a summary of the work on this task so far for the assistant that continues it: " +
-	"what was tried, every tool result, fact, name, number and decision it still needs, and what is left to do. " +
+	"what was tried, every instruction the user gave meanwhile, every tool result, fact, name, number and decision it still needs, and what is left to do. " +
 	"Reply with only the summary."
 
 // compactTask replaces the tool-loop rounds of a task before its latest with a
@@ -218,7 +221,7 @@ func (o *Orchestrator) compactTask(ctx context.Context, in StartRunInput, runID 
 		msgs = append(msgs, model.Message{Role: model.RoleSystem, Content: agent.Instructions})
 	}
 	msgs = append(msgs, model.Message{Role: model.RoleUser, Content: b.String()})
-	resp, err := o.modelCall(ctx, in.scope(runID, taskID), agent, compactionPurpose, model.ChatRequest{Messages: msgs})
+	resp, err := o.modelCall(ctx, in.scope(runID, taskID), agent, compactionPurpose, 0, model.ChatRequest{Messages: msgs})
 	if err != nil {
 		return nil, err
 	}

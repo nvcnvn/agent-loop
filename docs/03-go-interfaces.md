@@ -163,10 +163,11 @@ import (
 type Orchestrator interface {
     StartRun(ctx context.Context, input core.RunInput) (core.RunHandle, error)
     // PostMessage stores a human message and answers the session's oldest open ask_human question
-    // with it (an approval with request gate "input"); with run, it checks the run first and
-    // starts it with the message as input "message" instead. PostedMessage reports the event, the
-    // run it answered or started, and whether an earlier post with the run's key had started it.
-    PostMessage(ctx context.Context, tenantID core.TenantID, sessionID core.SessionID, by core.PrincipalID, role, content string, run *StartRunInput) (PostedMessage, error)
+    // with it (an approval with request gate "input"), or else tells the agents of its unfinished
+    // run; with Run, it checks the run first and starts it with the message as input "message"
+    // instead. PostedMessage reports the event, the run it answered, told or started, and whether
+    // an earlier post with the run's key had started it.
+    PostMessage(ctx context.Context, message HumanMessage) (PostedMessage, error)
     // Resume records by as the actor of the events that mark the resumption.
     Resume(ctx context.Context, tenantID core.TenantID, runID core.RunID, by core.PrincipalID) error
     // Cancel records by and reason in an audit event, then stops the run; a finished run gives
@@ -269,7 +270,7 @@ type Committer interface {
 // events after afterSeq in order until ctx ends or the returned func is called.
 type EventStore interface {
     Append(ctx context.Context, events []core.Event) ([]core.Event, error)
-    ListRunEvents(ctx context.Context, tenantID core.TenantID, runID core.RunID, afterSeq int64, limit int) ([]core.Event, error)
+    ListRunEvents(ctx context.Context, tenantID core.TenantID, runID core.RunID, afterSeq int64, limit int, types ...string) ([]core.Event, error)
     ListSessionEvents(ctx context.Context, tenantID core.TenantID, sessionID core.SessionID, afterSeq int64, limit int) ([]core.Event, error)
     Subscribe(ctx context.Context, runID core.RunID, afterSeq int64) (<-chan core.Event, func())
 }

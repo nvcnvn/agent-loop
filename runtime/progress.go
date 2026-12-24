@@ -50,6 +50,7 @@ type taskProgress struct {
 	replies  int                 // the agent's model calls that completed
 	messages []model.Message     // the conversation its last model call was asked with
 	reply    *model.ChatResponse // the answer to it, once it completed
+	heard    int64               // the sequence of the last message to the run in that conversation
 	forgiven int                 // failed attempts that do not count, as a person resumed the run after them
 	calls    []*callProgress     // the reply's tool calls, once they were scheduled, in its order
 }
@@ -349,7 +350,10 @@ func finished(t *taskProgress) int {
 }
 
 func (t *taskProgress) addModelEvent(ev core.Event) error {
-	var p struct{ Agent, Purpose string }
+	var p struct {
+		Agent, Purpose string
+		Heard          int64
+	}
 	if ev.Type == core.EvModelStarted {
 		if err := json.Unmarshal(ev.Payload, &p); err != nil {
 			return err
@@ -360,6 +364,9 @@ func (t *taskProgress) addModelEvent(ev core.Event) error {
 		var h struct{ Request model.ChatRequest }
 		if err := json.Unmarshal(ev.HiddenPayload, &h); err != nil {
 			return err
+		}
+		if p.Heard > t.heard {
+			t.heard, t.replies = p.Heard, 0
 		}
 		t.messages, t.reply, t.calls, t.asked = h.Request.Messages, nil, nil, ev.StepID
 		return nil

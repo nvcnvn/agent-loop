@@ -14,7 +14,7 @@ import (
 
 // modelCall makes one budgeted, traced and recorded model call for agent,
 // filling the request's IDs and model. purpose is empty for a turn of the task.
-func (o *Orchestrator) modelCall(ctx context.Context, at scope, agent Agent, purpose string, req model.ChatRequest) (model.ChatResponse, error) {
+func (o *Orchestrator) modelCall(ctx context.Context, at scope, agent Agent, purpose string, heard int64, req model.ChatRequest) (model.ChatResponse, error) {
 	if err := o.checkCost(ctx, at); err != nil {
 		return model.ChatResponse{}, err
 	}
@@ -26,6 +26,9 @@ func (o *Orchestrator) modelCall(ctx context.Context, at scope, agent Agent, pur
 	// ponytail: the whole request is stored per call, so a task's stored history
 	// grows quadratically with its tool loops; store deltas if that ever matters.
 	about := map[string]any{"model": agent.Model, "agent": agent.Name}
+	if heard > 0 {
+		about["heard"] = heard
+	}
 	if purpose != "" {
 		about["purpose"] = purpose
 	}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -387,12 +388,12 @@ func (m *MemStore) ListArtifactVersions(_ context.Context, tenant core.TenantID,
 	return out, nil
 }
 
-func (m *MemStore) ListRunEvents(_ context.Context, tenant core.TenantID, run core.RunID, afterSeq int64, limit int) ([]core.Event, error) {
+func (m *MemStore) ListRunEvents(_ context.Context, tenant core.TenantID, run core.RunID, afterSeq int64, limit int, types ...string) ([]core.Event, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	out := []core.Event{}
 	for _, ev := range m.events {
-		if ev.RunID == run && ev.TenantID == tenant && ev.Sequence > afterSeq {
+		if ev.RunID == run && ev.TenantID == tenant && ev.Sequence > afterSeq && (len(types) == 0 || slices.Contains(types, ev.Type)) {
 			out = append(out, ev)
 			if limit > 0 && len(out) >= limit {
 				break

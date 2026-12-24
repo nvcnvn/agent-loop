@@ -31,9 +31,6 @@ days, L a week or more.
 
 ### 1. Steer a run that is going
 
-- [ ] Deliver a message to a running run (M, tested). "STOP, wrong customer", posted while a run waited
-  for approval, was stored but the model never saw it. Store it as input of the run and add it at the
-  end of the conversation before the next model call, and once more before an answer is final.
 - [ ] Delegate without blocking (L, read). Add `background` to `delegate`, returning a task ID, with
   tools to check, wait for, message and cancel that task. The answer reaches the parent as such a
   message, and a parked parent gives up its slot.

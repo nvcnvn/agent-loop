@@ -153,6 +153,9 @@ func Commits(t *testing.T, s store.Store) {
 	if got := counts(); got != [5]int{1, 1, 1, 2, 2} {
 		t.Fatalf("tasks, messages, approvals, artifacts, events = %v", got)
 	}
+	if events, err := s.ListRunEvents(ctx, core.DefaultTenant, run, 0, 1, "two", "three"); err != nil || len(events) != 1 || events[0].Type != "two" {
+		t.Fatalf("events of two types: %+v %v", events, err)
+	}
 	if r, _ := s.GetRun(ctx, core.DefaultTenant, run); r.Status != core.RunRunning || r.StartedAt.IsZero() || r.FailureReason != "step" || r.Usage != usage {
 		t.Fatalf("run %+v", r)
 	}
@@ -200,11 +203,18 @@ func Commits(t *testing.T, s store.Store) {
 	if r, _ := s.GetRun(ctx, core.DefaultTenant, run); r.EndedAt.IsZero() || r.Owner != "" || r.Usage != usage {
 		t.Fatalf("ended run %+v", r)
 	}
+	unfinished := store.Change{TenantID: core.DefaultTenant, RunID: run, Run: store.RunUpdate{WhileUnfinished: true}}
+	if _, err := s.Commit(ctx, unfinished); !errors.Is(err, core.ErrConflict) {
+		t.Fatalf("change of an unfinished run, once it has ended: %v", err)
+	}
 	if _, err := s.Commit(ctx, store.Change{TenantID: core.DefaultTenant, RunID: run, Run: store.RunUpdate{Status: core.RunQueued}}); err != nil {
 		t.Fatal(err)
 	}
 	if r, _ := s.GetRun(ctx, core.DefaultTenant, run); !r.EndedAt.IsZero() || r.FailureReason != "" {
 		t.Fatalf("reopened run %+v", r)
+	}
+	if _, err := s.Commit(ctx, unfinished); err != nil {
+		t.Fatalf("change of an unfinished run: %v", err)
 	}
 }
 

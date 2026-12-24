@@ -56,15 +56,15 @@ func (s *Store) insertEvent(ctx context.Context, tx pgx.Tx, ev core.Event) (core
 	return ev, mapErr(err)
 }
 
-func (s *Store) ListRunEvents(ctx context.Context, tenant core.TenantID, run core.RunID, afterSeq int64, limit int) ([]core.Event, error) {
+func (s *Store) ListRunEvents(ctx context.Context, tenant core.TenantID, run core.RunID, afterSeq int64, limit int, types ...string) ([]core.Event, error) {
 	q := `SELECT event_id, tenant_id, session_id, run_id, sequence, session_sequence,
 	             event_type, visibility, actor_id, task_id, step_id, parent_event_id,
 	             correlation_id, causation_id, payload, hidden_payload,
 	             occurred_at, recorded_at
-	      FROM run_events WHERE tenant_id=$1 AND run_id=$2 AND sequence>$3 ORDER BY sequence`
-	args := []any{string(tenant), string(run), afterSeq}
+	      FROM run_events WHERE tenant_id=$1 AND run_id=$2 AND sequence>$3 AND ($4::text[] IS NULL OR event_type = ANY($4)) ORDER BY sequence`
+	args := []any{string(tenant), string(run), afterSeq, types}
 	if limit > 0 {
-		q += " LIMIT $4"
+		q += " LIMIT $5"
 		args = append(args, limit)
 	}
 	return s.queryEvents(ctx, q, args...)
