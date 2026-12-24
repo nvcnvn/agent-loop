@@ -46,6 +46,7 @@ type taskProgress struct {
 	store.Task
 	taken      bool // this execution continues or uses it
 	spawned    core.EventID
+	place      string               // see taskSpec
 	asked      core.StepID          // its last model call
 	replies    int                  // the agent's model calls that completed
 	request    model.ChatRequest    // of that call
@@ -113,11 +114,12 @@ func (o *Orchestrator) loadProgress(ctx context.Context, run store.Run) (*progre
 		switch ev.Type {
 		case core.EvTaskSpawned:
 			t.spawned = ev.ID
-			var at struct{ Stage string }
+			var at struct{ Stage, Place string }
 			if err := json.Unmarshal(ev.Payload, &at); err != nil {
 				bad = cmp.Or(bad, fmt.Errorf("%w %s: %w", errUnreadable, ev.ID, err))
 				continue
 			}
+			t.place = at.Place
 			inStage[at.Stage] = append(inStage[at.Stage], ev.TaskID)
 		case core.EvRunStateChanged:
 			var change struct {
@@ -348,13 +350,15 @@ func (p *progress) addTask(t *taskProgress) {
 		key = taskKey(in.Stage, t.AgentName, in.Prompt)
 	}
 	if q := p.tasks[key]; t.Attempt > 1 {
-		if i := slices.IndexFunc(q, func(o *taskProgress) bool { return o.Status == core.TaskFailed && o.Attempt == t.Attempt-1 }); i >= 0 {
+		if i := atPlace(q, t.place, func(o *taskProgress) (string, bool) {
+			return o.place, o.Status == core.TaskFailed && o.Attempt == t.Attempt-1
+		}); i >= 0 {
 			t.forgiven = cmp.Or(t.forgiven, q[i].forgiven)
 			p.tasks[key] = slices.Delete(q, i, i+1)
 		}
 	}
 	p.tasks[key] = append(p.tasks[key], t)
-	// Tasks under one key do the same work, so what is finished is used first.
+	// Tasks under one key and at one place do the same work, so what is finished is used first.
 	slices.SortStableFunc(p.tasks[key], func(a, b *taskProgress) int {
 		return cmp.Compare(finished(b), finished(a))
 	})
@@ -456,20 +460,37 @@ func (p *progress) takeStage(stage string) (map[string]string, bool) {
 	return q[0], true
 }
 
-// takeTask returns the next earlier task under key, or nil.
-func (p *progress) takeTask(key string) *taskProgress {
+// atPlace returns the index of the first task that did the work of the agent at place, or -1. at tells the place of a
+// task and whether it is wanted at all. Tasks of older versions have no place and stand in for any that is missing.
+func atPlace[T any](tasks []T, place string, at func(T) (string, bool)) int {
+	unplaced := -1
+	for i, t := range tasks {
+		p, wanted := at(t)
+		if wanted && p == place {
+			return i
+		}
+		if wanted && p == "" && unplaced < 0 {
+			unplaced = i
+		}
+	}
+	return unplaced
+}
+
+// takeTask returns the next earlier task under key and at place, or nil.
+func (p *progress) takeTask(key, place string) *taskProgress {
 	if p == nil {
 		return nil
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	q := p.tasks[key]
-	if len(q) == 0 {
+	i := atPlace(p.tasks[key], place, func(t *taskProgress) (string, bool) { return t.place, true })
+	if i < 0 {
 		return nil
 	}
-	p.tasks[key] = q[1:]
-	q[0].taken = true
-	return q[0]
+	t := p.tasks[key][i]
+	p.tasks[key] = slices.Delete(p.tasks[key], i, i+1)
+	t.taken = true
+	return t
 }
 
 // abandoned returns the tasks an earlier execution left running and this one did not continue, as failed.

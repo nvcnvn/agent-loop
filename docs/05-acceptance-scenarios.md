@@ -15,9 +15,10 @@
    `TestPg_ResumeAndReExecuteKeepToolOutput`), a call of unknown outcome is not repeated
    (`TestCutOffCallWithUnknownOutcomeIsNotRepeated`), the agents are the ones the run started with
    (`TestResumedRunKeepsTheAgentsItStartedWith`), a stage that ended with failed agents stays ended
-   (`TestResumeDoesNotRepeatAPartlyFailedStage`), and a run that keeps stopping its processes fails
-   (`TestRunThatKeepsKillingItsProcessFails`), but not the runs queued behind it
-   (`TestRunsBehindOneThatKillsItsProcessesAreNotBlamed`).
+   (`TestResumeDoesNotRepeatAPartlyFailedStage`), agents of a stage that differ only in their images
+   keep their own work (`TestTwinsOfAStageKeepTheirOwnWorkAfterACrash`), and a run that keeps
+   stopping its processes fails (`TestRunThatKeepsKillingItsProcessFails`), but not the runs queued
+   behind it (`TestRunsBehindOneThatKillsItsProcessesAreNotBlamed`).
 5. Resume a failed or timed-out run: it goes back to `queued`, completed tasks are reused and the
    failed task goes on. Succeeded and canceled runs cannot be resumed.
 6. Agents see the session's earlier human messages (always as user turns) and earlier runs' answers

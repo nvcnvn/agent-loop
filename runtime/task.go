@@ -172,7 +172,7 @@ func (o *Orchestrator) runAgentStep(ctx context.Context, runID core.RunID, in St
 // stopped. Every attempt is a task that counts as a sub-agent.
 func (o *Orchestrator) runTask(ctx context.Context, runID core.RunID, in StartRunInput, spec taskSpec, reserved bool) (string, error) {
 	first := 1
-	prior := in.prior.takeTask(spec.key())
+	prior := in.prior.takeTask(spec.key(), spec.place)
 	if prior != nil {
 		if prior.Status == core.TaskCompleted {
 			var out struct{ Content string }
