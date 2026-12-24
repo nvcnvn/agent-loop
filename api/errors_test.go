@@ -131,11 +131,13 @@ func (s *outage) Commit(ctx context.Context, c store.Change) ([]core.Event, erro
 }
 
 func TestReExecutionThatIsLostIsAFailure(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
 	for left := int32(0); ; left++ {
 		s := &outage{Store: store.NewMemStore()}
 		s.left.Store(1000)
 		orch := runtime.NewOrchestrator(s, tool.NewRegistry(), []runtime.Agent{{Name: "a", Model: "m", Provider: model.NewMockProvider(model.MockResponse{Content: "x"})}})
-		orch.Log, orch.Lease = slog.New(slog.DiscardHandler), 100*time.Millisecond
+		orch.Log = slog.New(slog.DiscardHandler)
 		var run core.RunID
 		for ev, err := range orch.Run(t.Context(), runtime.Ask("a", "x")) {
 			if err != nil {
@@ -147,7 +149,10 @@ func TestReExecutionThatIsLostIsAFailure(t *testing.T) {
 		srv.Log = orch.Log
 		s.left.Store(left)
 		rec := httptest.NewRecorder()
-		srv.Handler().ServeHTTP(rec, httptest.NewRequest("POST", "/v1/runs/"+string(run)+"/reexecute", nil))
+		srv.Handler().ServeHTTP(rec, httptest.NewRequestWithContext(ctx, "POST", "/v1/runs/"+string(run)+"/reexecute", nil))
+		if ctx.Err() != nil {
+			t.Fatalf("after %d writes: no answer", left)
+		}
 		var got struct{ Status, Code string }
 		_ = json.Unmarshal(rec.Body.Bytes(), &got)
 		if got.Status == string(core.RunSucceeded) {

@@ -650,9 +650,9 @@ func (o *Orchestrator) execute(ctx context.Context, runID core.RunID, in StartRu
 	done := func() {
 		o.LoopDet.Reset(runID)
 		o.Budget.Forget(runID)
-		o.mu.Lock()
-		delete(o.runs, runID)
-		o.mu.Unlock()
+		if o.replay == nil { // ReExecute asks how the copy ended, maybe after it did
+			o.unregister(runID)
+		}
 	}
 	// Whatever stopped this execution, a run that got to its end or to a pause has that recorded.
 	var final error
