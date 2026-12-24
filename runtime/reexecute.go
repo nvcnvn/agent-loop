@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"sync"
 
 	"github.com/nvcnvn/agent-loop/core"
@@ -43,7 +44,6 @@ func (o *Orchestrator) ReExecute(ctx context.Context, tenant core.TenantID, runI
 	if err != nil {
 		return Result{}, err
 	}
-	recorded.succeeded = run.Status == core.RunSucceeded
 
 	in := StartRunInput{TenantID: tenant, PrincipalID: by, Limits: run.Limits, parent: runID}
 	if err := json.Unmarshal(run.Workflow, &in.Workflow); err != nil {
@@ -88,7 +88,6 @@ type replay struct {
 	mu        sync.Mutex
 	unread    map[string][]*taskReplay    // the original's tasks nobody follows yet, per replayKey, oldest first
 	following map[core.TaskID]*taskReplay // per task of the copy; "" is the run's own
-	succeeded bool                        // the original, whatever loops were detected in it
 }
 
 // taskReplay is what a task of the original recorded.
@@ -96,9 +95,14 @@ type taskReplay struct {
 	id        core.TaskID
 	place     string // see taskSpec
 	exchanges []model.Exchange
+	last      core.StepID             // of the last of them
 	models    *model.Replayer         // of exchanges
 	results   map[string][]toolResult // of its tool calls, per toolKey, in recorded order
 	asked     [][]model.Message       // the conversations of its agent's turns that the copy has not reached, oldest first
+	unheard   int                     // 1 if the last of them got no reply
+	replies   int                     // to its agent's turns that the copy has got; while the original is read, that it recorded
+	forgiven  []int                   // the replies, by number, that failed the task, which later went on from them
+	loop      string                  // the detected loop that stopped the task for good
 }
 
 func replayKey(parent core.TaskID, stage, agent, prompt string) string {
@@ -155,6 +159,7 @@ func recordedOutputs(events []core.Event) (*replay, error) {
 			}
 			calls[ev.StepID] = call{t, request, p.Purpose == ""}
 			if p.Purpose == "" {
+				t.loop = ""
 				open[ev.TaskID], last[ev.TaskID] = ev.StepID, request
 			}
 		case core.EvModelCompleted:
@@ -168,10 +173,46 @@ func recordedOutputs(events []core.Event) (*replay, error) {
 			if !known {
 				return nil, fmt.Errorf("%w: model call %s has no stored request", ErrNotRecorded, ev.StepID)
 			}
-			c.task.exchanges = append(c.task.exchanges, model.Exchange{Request: c.request, Response: *h.Response})
+			if n := len(c.task.exchanges); n > 0 && !c.turn && !calls[c.task.last].turn && alike(c.task.exchanges[n-1].Request.Messages, c.request.Messages) {
+				c.task.exchanges = c.task.exchanges[:n-1] // a crash lost the first summary, and the task went on with this one
+			}
+			c.task.exchanges, c.task.last = append(c.task.exchanges, model.Exchange{Request: c.request, Response: *h.Response}), ev.StepID
 			if c.turn {
 				c.task.asked = append(c.task.asked, c.request.Messages)
+				c.task.replies++
 				delete(open, ev.TaskID)
+			}
+		case core.EvSystem:
+			var p struct {
+				Event, Error string
+				AfterFailure bool `json:"after_failure"`
+			}
+			if err := json.Unmarshal(ev.Payload, &p); err != nil {
+				return nil, fmt.Errorf("event %s: %w", ev.ID, err)
+			}
+			t := tasks[ev.TaskID]
+			if t == nil {
+				continue
+			}
+			switch {
+			case p.Event == loopDetected:
+				t.loop = p.Error
+			case p.Event == stageHandedBack:
+				t.loop = ""
+			case p.Event == taskResumed && p.AfterFailure:
+				if _, unheard := open[ev.TaskID]; !unheard {
+					t.forgiven = append(t.forgiven, t.replies)
+				}
+			}
+		case core.EvError:
+			var p struct {
+				WillRetry bool `json:"will_retry"`
+			}
+			if err := json.Unmarshal(ev.Payload, &p); err != nil {
+				return nil, fmt.Errorf("event %s: %w", ev.ID, err)
+			}
+			if t := tasks[ev.TaskID]; t != nil && p.WillRetry {
+				t.loop = ""
 			}
 		case core.EvToolScheduled:
 			var p struct {
@@ -198,8 +239,9 @@ func recordedOutputs(events []core.Event) (*replay, error) {
 	}
 	for _, id := range order {
 		t := tasks[id]
+		t.replies = 0
 		if step, cutOff := open[id]; cutOff { // the task never got an answer to its last turn, and the copy asks it to say so
-			t.asked = append(t.asked, calls[step].request.Messages)
+			t.asked, t.unheard = append(t.asked, calls[step].request.Messages), 1
 		}
 		var err error
 		if t.models, err = model.NewReplayer(t.exchanges); err != nil {
@@ -221,11 +263,9 @@ func (r *replay) follow(id core.TaskID, spec taskSpec) {
 		parent = p.id
 	}
 	key := replayKey(parent, spec.stage, spec.agent.Name, spec.prompt)
-	for i, t := range r.unread[key] {
-		if t.place == spec.place || t.place == "" { // recorded before tasks had a place
-			r.unread[key], r.following[id] = slices.Delete(r.unread[key], i, i+1), t
-			return
-		}
+	if i := atPlace(r.unread[key], spec.place, func(t *taskReplay) (string, bool) { return t.place, true }); i >= 0 {
+		r.following[id] = r.unread[key][i]
+		r.unread[key] = slices.Delete(r.unread[key], i, i+1)
 	}
 }
 
@@ -239,8 +279,57 @@ func (r *replay) chat(ctx context.Context, task core.TaskID, purpose string, req
 	resp, err := t.models.Chat(ctx, req)
 	if err == nil && purpose == "" {
 		t.asked = t.asked[1:]
+		t.replies++
 	}
 	return resp, err
+}
+
+// asksNext reports whether the next turn of the original's agent is about messages as they are, without a new summary.
+func (r *replay) asksNext(task core.TaskID, messages []model.Message) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	t := r.following[task]
+	return t != nil && len(t.asked) > 0 && alike(t.asked[0], messages)
+}
+
+// loops returns how many tool loops the agent of a task has used before its next turn, which would be used by the
+// copy's count: a process that took the original over may have counted otherwise.
+func (r *replay) loops(task core.TaskID, used, most int) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	t := r.following[task]
+	if t == nil || len(t.asked) == 0 {
+		return used
+	}
+	next := t.asked[0]
+	if next[len(next)-1].Content == answerNow {
+		return most
+	}
+	if used == most {
+		return 0
+	}
+	return used
+}
+
+// forgave reports whether the last reply failed the original's task, which later went on from it with all its tool
+// loops, as a person resumed the run or the process ended before anyone was told.
+func (r *replay) forgave(task core.TaskID) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	t := r.following[task]
+	return t != nil && slices.Contains(t.forgiven, t.replies)
+}
+
+// loop returns the loop that stopped the original's task where one is detected in the copy's, or nil if the task went
+// on: someone let it, or a new process, which forgets what was repeated.
+func (r *replay) loop(task core.TaskID) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	t := r.following[task]
+	if t == nil || t.loop == "" || len(t.asked) > t.unheard {
+		return nil
+	}
+	return fmt.Errorf("%w%s", errLoopDetected, strings.TrimPrefix(t.loop, errLoopDetected.Error()))
 }
 
 // hear returns what the agent of a task, whose conversation is messages, heard
@@ -253,16 +342,12 @@ func (r *replay) hear(task core.TaskID, messages []model.Message) []model.Messag
 	if t == nil || len(t.asked) == 0 {
 		return nil
 	}
-	lastTurns := func(m []model.Message) []model.Message {
-		for i, turn := range slices.Backward(m) {
-			if turn.Role != model.RoleUser {
-				return m[i+1:]
-			}
-		}
-		return m
-	}
 	next, has := lastTurns(withoutAnswerNow(t.asked[0])), len(lastTurns(messages))
-	return next[min(has, len(next)):]
+	next = next[min(has, len(next)):]
+	if len(next) > 0 && strings.HasPrefix(next[0].Content, notMatching) { // the copy rejects the answer itself, before it hears more
+		return nil
+	}
+	return next
 }
 
 func toolKey(name string, input json.RawMessage) string {

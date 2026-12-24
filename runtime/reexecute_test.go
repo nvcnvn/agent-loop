@@ -301,6 +301,7 @@ func TestReExecuteGoesByTheLoopsOfTheOriginal(t *testing.T) {
 	for name, configure := range map[string]func(*runtime.Orchestrator){
 		"patient":  func(o *runtime.Orchestrator) { o.LoopDet = policy.NewLoopDetector(100) },
 		"approved": func(o *runtime.Orchestrator) { o.LoopResponse = runtime.LoopApprove },
+		"resumed":  func(*runtime.Orchestrator) {},
 	} {
 		s := store.NewMemStore()
 		o := oneAgent(t, s, "o", same(8), newEffects())
@@ -312,6 +313,14 @@ func TestReExecuteGoesByTheLoopsOfTheOriginal(t *testing.T) {
 		if name == "approved" {
 			id := awaitApprovalRequest(t, s, run)
 			if err := s.ResolveApproval(ctx, core.DefaultTenant, id, "approved", core.DefaultPrincipal, nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if name == "resumed" {
+			if res, _ := o.Wait(ctx, core.DefaultTenant, run); res.Status != core.RunFailed {
+				t.Fatalf("%+v", res)
+			}
+			if err := o.Resume(ctx, core.DefaultTenant, run, core.DefaultPrincipal, core.Limits{}); err != nil {
 				t.Fatal(err)
 			}
 		}

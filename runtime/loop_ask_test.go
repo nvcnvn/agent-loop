@@ -84,6 +84,7 @@ func TestResumeLetsAHandBackLoopCarryOn(t *testing.T) {
 			if asked, _ := s.ListApprovals(ctx, core.DefaultTenant, store.ApprovalFilter{RunID: run}); len(asked) > 1 {
 				t.Fatalf("asked %d times", len(asked))
 			}
+			reExecutedAlike(ctx, t, second, run)
 		})
 	}
 }

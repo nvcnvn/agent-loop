@@ -544,13 +544,15 @@ Two kinds of replay use them:
   apart): its agent hears what people wrote before the same turn, every model call is answered with
   the response recorded for an identical request of that task, and every tool call with the result
   recorded for the same tool and input of that task, in recorded order, with its recorded cost.
-  Approvals are not asked again, since their outcome is in the recorded result, a loop that the
-  original got past does not stop its copy, and a call whose error failed its task (`fatal`) fails
-  the copy's alike. The copy ends like the original unless the runtime now builds different requests
-  or treats the same responses differently; a request that was never recorded fails the copy with
-  `model.ErrNoFixture`, naming the request. So does usually the copy of a run that paused while
-  other agents worked: it does not stop at the same moment, and asks what was never answered. A run
-  whose events lack a request or a response answers 422 (`runtime.ErrNotRecorded`); one that has not
+  Approvals are not asked again, since their outcome is in the recorded result, and a call whose
+  error failed its task (`fatal`) fails the copy's alike. A detected loop stops a task of the copy
+  only where it stopped the original's, and a task that failed and later went on, as someone resumed
+  the run or its process ended, goes on in the copy at once. The copy ends like the original unless
+  the runtime now builds different requests or treats the same responses differently; a request that
+  was never recorded fails the copy with `model.ErrNoFixture`, naming the request. So does usually
+  the copy of a run that paused while other agents worked, or that was given up as its processes
+  kept stopping: it does not stop at the same moment, and asks what was never answered. A run whose
+  events lack a request or a response answers 422 (`runtime.ErrNotRecorded`); one that has not
   finished answers 409.
 
 ## 8. Policy and Budget Contract

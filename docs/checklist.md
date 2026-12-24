@@ -1,9 +1,9 @@
 # Improvement Checklist
 
 What to improve in how agents are orchestrated, from comparing this framework with similar projects
-(December 2026) and testing its behaviour against theirs. Finished items are deleted. An item is
-worth doing only if it keeps the core values: **simple**, **Go for concurrency**, **PostgreSQL for
-everything it can do**.
+(December 2026) and testing its behaviour against theirs. Nothing is planned now: what is left waits
+for evidence that someone needs it. Finished items are deleted. An item is worth doing only if it
+keeps the core values: **simple**, **Go for concurrency**, **PostgreSQL for everything it can do**.
 
 ## What the comparison shows
 
@@ -21,13 +21,6 @@ complicated designs.
 | [Anthropic's research system](https://www.anthropic.com/engineering/multi-agent-research-system), [Claude Managed Agents](https://platform.claude.com/docs/en/managed-agents/budgets) | A lead that blocks on its sub-agents is the bottleneck and cannot steer them. A spent budget pauses the run, and raising it continues. |
 | [Genkit Go](https://github.com/firebase/genkit), [ADK Go](https://github.com/google/adk-go), [Eino](https://github.com/cloudwego/eino) | A tool is a typed Go function whose schema comes from its types. Eino now marks [agent transfer, workflow agents and the supervisor](https://www.cloudwego.io/docs/eino/release_notes_and_migration/eino_v0.9._agentic-runtime/eino_v0.9_migration_notes/) "not recommended". |
 | [Scaling Agent Systems](https://arxiv.org/abs/2512.08296) | Several agents did up to 81% better than one on work that splits, and up to 70% worse on sequential work. Measure before adding agents. |
-
-## Checklist
-
-- [ ] Re-execute every run alike. The copy of a run that crashed about three times, with background
-  helpers and history summaries in each task, still asks for something never recorded in about one
-  case in six, and in one in forty without crashes. The task then fails, naming the request, and with
-  it the copy, or a `best_effort` stage goes on without it.
 
 ## Waiting for evidence
 

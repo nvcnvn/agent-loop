@@ -436,12 +436,18 @@ func (o *Orchestrator) agentLoop(ctx context.Context, runID core.RunID, in Start
 		}
 		last := loops == agent.MaxToolLoops
 		if reply == nil {
-			var err error
-			if messages, err = o.compactTask(ctx, in, runID, taskID, spec.prompt, messages, loopStart); err != nil {
-				return "", fmt.Errorf("compact task: %w", err)
-			}
-			if _, err := hear(); err != nil {
+			// Before the summary, for whether there is one must not depend on when a message came.
+			heard, err := hear()
+			if err != nil {
 				return "", err
+			}
+			if !heard || o.replay == nil || !o.replay.asksNext(taskID, messages) { // earlier versions decided before they heard
+				if messages, err = o.compactTask(ctx, in, runID, taskID, spec.prompt, messages, loopStart); err != nil {
+					return "", fmt.Errorf("compact task: %w", err)
+				}
+			}
+			if o.replay != nil {
+				loops = o.replay.loops(taskID, loops, agent.MaxToolLoops)
 			}
 			tools := toolSpecs
 			if last = loops == agent.MaxToolLoops; last {
@@ -465,6 +471,9 @@ func (o *Orchestrator) agentLoop(ctx context.Context, runID core.RunID, in Start
 		}
 		resp, earlier := *reply, calls
 		reply, calls = nil, nil
+		if last && o.replay != nil && o.replay.forgave(taskID) {
+			messages, loops, last = withoutAnswerNow(messages), -1, false
+		}
 		messages = append(messages, resp.Message)
 		if len(resp.ToolCalls) > 0 {
 			if last {
@@ -498,7 +507,7 @@ func (o *Orchestrator) agentLoop(ctx context.Context, runID core.RunID, in Start
 				}
 				messages = append(messages, model.Message{
 					Role:    model.RoleUser,
-					Content: "Your answer does not match the required output schema: " + err.Error() + "\nReply with only a JSON document that matches it.",
+					Content: notMatching + err.Error() + "\nReply with only a JSON document that matches it.",
 				})
 				continue
 			}
@@ -520,6 +529,19 @@ func withoutAnswerNow(messages []model.Message) []model.Message {
 	}
 	return messages
 }
+
+// lastTurns returns the user turns at the end of messages.
+func lastTurns(messages []model.Message) []model.Message {
+	for i, turn := range slices.Backward(messages) {
+		if turn.Role != model.RoleUser {
+			return messages[i+1:]
+		}
+	}
+	return messages
+}
+
+// notMatching begins the turn that tells an agent why its answer was rejected.
+const notMatching = "Your answer does not match the required output schema: "
 
 // answerNow asks an agent that used up its MaxToolLoops for what it has, in one more model call without tools.
 const answerNow = "You cannot call tools anymore. Answer now with what you have found out, and say what is missing."
