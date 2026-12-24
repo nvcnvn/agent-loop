@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -458,6 +459,8 @@ func (s *slowProvider) Chat(ctx context.Context, _ model.ChatRequest) (model.Cha
 	}
 }
 
+const noSpace = "no space left on device"
+
 // readOnly is a store that still hands out runs but takes no other writes.
 type readOnly struct {
 	store.Store
@@ -475,7 +478,7 @@ func (s *readOnly) NextRun(ctx context.Context, w store.Worker) (store.Claim, er
 
 func (s *readOnly) Commit(ctx context.Context, c store.Change) ([]core.Event, error) {
 	if s.broken.Load() {
-		return nil, errors.New("no space left on device")
+		return nil, errors.New(noSpace)
 	}
 	return s.Store.Commit(ctx, c)
 }
@@ -500,7 +503,11 @@ func TestRunThatCannotBeReleasedIsNotClaimedInALoop(t *testing.T) {
 		t.Errorf("claimed %d times in 10 leases", n)
 	}
 	s.broken.Store(false)
-	if res, err := o.Wait(ctx, core.DefaultTenant, run); err != nil || res.Outputs["s"] != "done" {
+	res, err := o.Wait(ctx, core.DefaultTenant, run)
+	for err != nil && strings.Contains(err.Error(), noSpace) { // of an attempt that began before
+		res, err = o.Wait(ctx, core.DefaultTenant, run)
+	}
+	if err != nil || res.Outputs["s"] != "done" {
 		t.Fatalf("%+v %v", res, err)
 	}
 }
