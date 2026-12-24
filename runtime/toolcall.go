@@ -119,7 +119,7 @@ func (o *Orchestrator) runToolCalls(ctx context.Context, at scope, calls []model
 		case p.refused != nil:
 			out[i], err = o.toolFailed(ctx, at, p.call, p.tc, p.refused, false)
 		default:
-			out[i], err = o.invokeTool(ctx, waiting, at, &p)
+			out[i], err = o.invokeTool(ctx, waiting, at, &p, fail)
 		}
 		return err
 	}
@@ -279,7 +279,7 @@ func repeatable(def core.ToolDefinition) bool {
 // invokeTool runs a tool call, retrying it as ToolRetry allows, within its time budgets.
 // Once waiting ends, as another call failed the task, a call that has not started
 // never does, no person is asked, and a delegated agent stops; a tool that runs may finish.
-func (o *Orchestrator) invokeTool(ctx, waiting context.Context, at scope, p *plannedTool) (_ model.Message, err error) {
+func (o *Orchestrator) invokeTool(ctx, waiting context.Context, at scope, p *plannedTool, failed func(error)) (_ model.Message, err error) {
 	if p.builtin {
 		ctx = waiting
 	}
@@ -299,7 +299,12 @@ func (o *Orchestrator) invokeTool(ctx, waiting context.Context, at scope, p *pla
 	if err := slot.take(waiting); err != nil {
 		return model.Message{}, fmt.Errorf("tool %s: %w", call.Tool.Name, err)
 	}
-	defer slot.leave()
+	defer func() {
+		if err != nil {
+			failed(err) // before the next call gets the slot
+		}
+		slot.leave()
+	}()
 	if waiting.Err() != nil { // a call stored as started counts as one that may have happened
 		return model.Message{}, fmt.Errorf("tool %s: %w", call.Tool.Name, waiting.Err())
 	}

@@ -101,17 +101,19 @@ func TestFailedStageWithdrawsTheQuestionAboutHandBacks(t *testing.T) {
 func TestNoCallOfATakenToolSlotStartsAfterAFailedOne(t *testing.T) {
 	ctx, cancel := waitCtx()
 	defer cancel()
-	s := store.NewMemStore()
-	var ran atomic.Int32
-	o := orchestrator(s, toolsOf(t, map[string]tool.ExecutorFunc{"spend": func(context.Context, tool.Call) (tool.Result, error) {
-		ran.Add(1)
-		time.Sleep(20 * time.Millisecond)
-		return tool.Result{CostUnits: 100}, core.ErrBudgetExceeded
-	}}, parallel), runtime.Agent{Name: "a", Model: "m", Tools: []string{"spend"}, Provider: always(callTools(`spend {"n":1}`, `spend {"n":2}`, `spend {"n":3}`))})
-	o.Concurrency.PerTool = 1
-	run := startRun(ctx, t, s, o, oneStage("a"), core.Limits{})
-	if res, _ := o.Wait(ctx, core.DefaultTenant, run); ran.Load() != 1 || res.Status != core.RunPaused {
-		t.Fatalf("%d calls ran: %+v", ran.Load(), res)
+	for range 300 {
+		s := store.NewMemStore()
+		var ran atomic.Int32
+		o := orchestrator(s, toolsOf(t, map[string]tool.ExecutorFunc{"spend": func(context.Context, tool.Call) (tool.Result, error) {
+			ran.Add(1)
+			time.Sleep(100 * time.Microsecond)
+			return tool.Result{CostUnits: 100}, core.ErrBudgetExceeded
+		}}, parallel), runtime.Agent{Name: "a", Model: "m", Tools: []string{"spend"}, Provider: always(callTools(`spend {"n":1}`, `spend {"n":2}`, `spend {"n":3}`))})
+		o.Concurrency.PerTool = 1
+		run := startRun(ctx, t, s, o, oneStage("a"), core.Limits{})
+		if res, _ := o.Wait(ctx, core.DefaultTenant, run); ran.Load() != 1 || res.Status != core.RunPaused {
+			t.Fatalf("%d calls ran: %+v", ran.Load(), res)
+		}
 	}
 }
 
