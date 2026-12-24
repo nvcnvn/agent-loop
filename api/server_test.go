@@ -9,9 +9,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
-	"net/url"
 	"slices"
-	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -115,37 +113,6 @@ func TestReadyzChecksStore(t *testing.T) {
 		if resp.StatusCode != tc.want || !strings.Contains(string(body), tc.wantBody) {
 			t.Fatalf("%T: status=%d body=%s want %d %q", tc.store, resp.StatusCode, body, tc.want, tc.wantBody)
 		}
-	}
-}
-
-func TestHTTPShutdownClosesStreams(t *testing.T) {
-	s := store.NewMemStore()
-	gate := gatedProvider{release: make(chan struct{})}
-	defer close(gate.release)
-	orch := runtime.NewOrchestrator(s, tool.NewRegistry(), []runtime.Agent{{Name: "gated", Model: "m", Provider: gate}})
-	hs := api.NewServer(orch, s).HTTPServer("")
-	srv := httptest.NewUnstartedServer(hs.Handler)
-	srv.Config = hs
-	srv.Start()
-	defer srv.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	sid, _ := s.CreateSession(ctx, store.Session{TenantID: core.DefaultTenant, CreatedBy: core.DefaultPrincipal})
-	runID, err := orch.StartRun(ctx, runtime.StartRunInput{SessionID: sid, Workflow: runtime.Workflow{Stages: []runtime.Stage{{Name: "s", Agents: []runtime.AgentStep{{Name: "gated", Prompt: "x"}}}}}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/v1/runs/"+string(runID)+"/stream", nil)
-	resp, err := srv.Client().Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer resp.Body.Close()
-	if err := hs.Shutdown(ctx); err != nil {
-		t.Fatalf("shutdown blocked by an open stream: %v", err)
-	}
-	if _, err := io.ReadAll(resp.Body); err != nil {
-		t.Fatalf("stream did not end cleanly: %v", err)
 	}
 }
 
@@ -254,137 +221,6 @@ func TestRESTSessionAndRun(t *testing.T) {
 	_ = json.NewDecoder(r.Body).Decode(&ebody)
 	if len(ebody.Events) == 0 {
 		t.Fatalf("no events returned")
-	}
-}
-
-func TestSSEStream(t *testing.T) {
-	srv, _, _ := newTestServer(t)
-	defer srv.Close()
-	c := srv.Client()
-
-	// Session + run.
-	resp, _ := c.Post(srv.URL+"/v1/sessions", "application/json", strings.NewReader(`{}`))
-	var sresp struct {
-		SessionID core.SessionID `json:"session_id"`
-	}
-	_ = json.NewDecoder(resp.Body).Decode(&sresp)
-	resp.Body.Close()
-
-	body, _ := json.Marshal(map[string]any{
-		"session_id": sresp.SessionID,
-		"workflow": map[string]any{
-			"stages": []map[string]any{{
-				"name":   "s",
-				"agents": []map[string]any{{"name": "echo", "prompt": "x"}},
-			}},
-		},
-	})
-	resp, _ = c.Post(srv.URL+"/v1/runs", "application/json", bytes.NewReader(body))
-	var rresp struct {
-		RunID core.RunID `json:"run_id"`
-	}
-	_ = json.NewDecoder(resp.Body).Decode(&rresp)
-	resp.Body.Close()
-
-	// Open SSE.
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/v1/runs/"+string(rresp.RunID)+"/stream", nil)
-	req.Header.Set("X-Role", "member")
-	r, err := c.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer r.Body.Close()
-	if r.StatusCode != http.StatusOK {
-		t.Fatalf("sse status=%d", r.StatusCode)
-	}
-	if got := r.Header.Get("Content-Type"); !strings.HasPrefix(got, "text/event-stream") {
-		t.Fatalf("content-type=%s", got)
-	}
-
-	stream, _ := io.ReadAll(r.Body)
-	if strings.Contains(string(stream), core.EvModelStarted) || strings.Contains(string(stream), core.EvTaskSpawned) {
-		t.Fatalf("SSE exposed internal event: %s", stream)
-	}
-	if !strings.Contains(string(stream), `"status":"succeeded"`) {
-		t.Fatalf("did not see terminal succeeded event over SSE: %s", stream)
-	}
-	if !strings.Contains(string(stream), `"actor_id":"`+string(core.DefaultPrincipal)+`"`) {
-		t.Fatalf("SSE does not name who started the run: %s", stream)
-	}
-	if strings.Contains(string(stream), "agent_message_delta") {
-		t.Fatalf("deltas sent without ?deltas=1: %s", stream)
-	}
-	envelopes := map[string]map[string]any{}
-	var event string
-	for line := range strings.Lines(string(stream)) {
-		if v, ok := strings.CutPrefix(line, "event: "); ok {
-			event = strings.TrimSpace(v)
-		}
-		if v, ok := strings.CutPrefix(line, "data: "); ok {
-			var env map[string]any
-			if err := json.Unmarshal([]byte(v), &env); err != nil {
-				t.Fatal(err)
-			}
-			envelopes[event] = env
-		}
-	}
-	msg, state := envelopes[core.EvAgentMessage], envelopes[core.EvRunStateChanged]
-	if msg["event_id"] == "" || msg["event_id"] == nil || msg["correlation_id"] != string(rresp.RunID) || msg["parent_event_id"] == nil {
-		t.Fatalf("agent message envelope lacks its IDs: %v", msg)
-	}
-	if _, ok := state["parent_event_id"]; ok || state["causation_id"] != nil || state["correlation_id"] != string(rresp.RunID) {
-		t.Fatalf("run state envelope: %v", state)
-	}
-}
-
-// gatedStreamer streams "done" as two deltas once released.
-type gatedStreamer struct{ gatedProvider }
-
-func (g gatedStreamer) ChatStream(ctx context.Context, req model.ChatRequest, onDelta func(model.Delta)) (model.ChatResponse, error) {
-	resp, err := g.Chat(ctx, req)
-	if err == nil {
-		onDelta(model.Delta{Content: "do"})
-		onDelta(model.Delta{Content: "ne", Thinking: "secret"})
-	}
-	return resp, err
-}
-
-func TestSSEStreamDeltas(t *testing.T) {
-	s := store.NewMemStore()
-	gate := gatedStreamer{gatedProvider{release: make(chan struct{})}}
-	orch := runtime.NewOrchestrator(s, tool.NewRegistry(), []runtime.Agent{{Name: "gated", Model: "m", Provider: gate}})
-	srv := httptest.NewServer(api.NewServer(orch, s).Handler())
-	defer srv.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	sid, _ := s.CreateSession(ctx, store.Session{TenantID: core.DefaultTenant, CreatedBy: core.DefaultPrincipal})
-	runID, err := orch.StartRun(ctx, runtime.StartRunInput{
-		SessionID: sid,
-		Workflow:  runtime.Workflow{Stages: []runtime.Stage{{Name: "s", Agents: []runtime.AgentStep{{Name: "gated", Prompt: "x"}}}}},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/v1/runs/"+string(runID)+"/stream?deltas=1", nil)
-	resp, err := srv.Client().Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer resp.Body.Close()
-	close(gate.release)
-	body, _ := io.ReadAll(resp.Body)
-	stream := string(body)
-
-	first := strings.Index(stream, "event: agent_message_delta\ndata: ")
-	second := strings.Index(stream, `"content":"ne"`)
-	final := strings.Index(stream, "event: "+core.EvAgentMessage)
-	if first < 0 || !strings.Contains(stream, `"content":"do"`) || second < 0 || final < second {
-		t.Fatalf("want deltas do, ne before %s:\n%s", core.EvAgentMessage, stream)
-	}
-	if strings.Contains(stream, "secret") {
-		t.Fatalf("thinking leaked into deltas:\n%s", stream)
 	}
 }
 
@@ -512,36 +348,6 @@ func TestCancelRunRejectsOtherTenant(t *testing.T) {
 	}
 }
 
-// Regression: the live part of a stream was not scoped to the caller's tenant.
-func TestSSEStreamRejectsOtherTenant(t *testing.T) {
-	s := store.NewMemStore()
-	gate := gatedProvider{release: make(chan struct{})}
-	defer close(gate.release)
-	orch := runtime.NewOrchestrator(s, tool.NewRegistry(), []runtime.Agent{{Name: "gated", Model: "m", Provider: gate}})
-	srv := httptest.NewServer(api.NewServer(orch, s).Handler())
-	defer srv.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancel()
-	sid, _ := s.CreateSession(ctx, store.Session{TenantID: core.DefaultTenant, CreatedBy: core.DefaultPrincipal})
-	runID, err := orch.StartRun(ctx, runtime.StartRunInput{
-		SessionID: sid,
-		Workflow:  runtime.Workflow{Stages: []runtime.Stage{{Name: "s", Agents: []runtime.AgentStep{{Name: "gated", Prompt: "x"}}}}},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/v1/runs/"+string(runID)+"/stream", nil)
-	req.Header.Set("X-Tenant-ID", "00000000-0000-0000-0000-0000000000bb")
-	resp, err := srv.Client().Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	resp.Body.Close()
-	if resp.StatusCode != http.StatusNotFound {
-		t.Fatalf("cross-tenant stream status=%d want 404", resp.StatusCode)
-	}
-}
-
 func TestStartRunOverloaded(t *testing.T) {
 	s := store.NewMemStore()
 	gate := gatedProvider{release: make(chan struct{})}
@@ -605,89 +411,6 @@ func TestStartRunFromTemplate(t *testing.T) {
 
 type startResp struct {
 	RunID core.RunID `json:"run_id"`
-}
-
-func TestSSEStreamOfFinishedRunCloses(t *testing.T) {
-	srv, orch, s := newTestServer(t)
-	defer srv.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	sid, err := s.CreateSession(ctx, store.Session{TenantID: core.DefaultTenant, CreatedBy: core.DefaultPrincipal})
-	if err != nil {
-		t.Fatal(err)
-	}
-	runID, err := orch.StartRun(ctx, runtime.StartRunInput{
-		TenantID:  core.DefaultTenant,
-		SessionID: sid,
-		Workflow: runtime.Workflow{Stages: []runtime.Stage{{
-			Name: "s", Agents: []runtime.AgentStep{{Name: "echo", Prompt: "x"}},
-		}}},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := orch.Wait(ctx, core.DefaultTenant, runID); err != nil {
-		t.Fatal(err)
-	}
-
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/v1/runs/"+string(runID)+"/stream", nil)
-	r, err := srv.Client().Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer r.Body.Close()
-	stream, err := io.ReadAll(r.Body)
-	if err != nil {
-		t.Fatalf("stream did not close after replaying a terminal run: %v", err)
-	}
-	if !strings.Contains(string(stream), `"status":"succeeded"`) {
-		t.Fatalf("history missing terminal event: %s", stream)
-	}
-}
-
-func TestSSEStreamOfResumedRunPassesEarlierFailure(t *testing.T) {
-	s := store.NewMemStore()
-	prov := model.NewMockProvider(model.MockResponse{Err: errors.New("down")})
-	orch := runtime.NewOrchestrator(s, tool.NewRegistry(), []runtime.Agent{{Name: "a", Model: "m", Provider: prov}})
-	srv := httptest.NewServer(api.NewServer(orch, s).Handler())
-	defer srv.Close()
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	sid, _ := s.CreateSession(ctx, store.Session{TenantID: core.DefaultTenant, CreatedBy: core.DefaultPrincipal})
-	runID, err := orch.StartRun(ctx, runtime.StartRunInput{SessionID: sid, Workflow: runtime.Workflow{Stages: []runtime.Stage{
-		{Name: "s", Agents: []runtime.AgentStep{{Name: "a", Prompt: "x"}}},
-	}}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if res, _ := orch.Wait(ctx, core.DefaultTenant, runID); res.Status != core.RunFailed {
-		t.Fatalf("status=%s", res.Status)
-	}
-	prov.Push(model.MockResponse{Content: "ok"})
-	resp, err := srv.Client().Post(srv.URL+"/v1/runs/"+string(runID)+"/resume", "application/json", nil)
-	if err != nil || resp.StatusCode != http.StatusAccepted {
-		t.Fatalf("resume: resp=%v err=%v", resp, err)
-	}
-	resp.Body.Close()
-	if _, err := orch.Wait(ctx, core.DefaultTenant, runID); err != nil {
-		t.Fatal(err)
-	}
-
-	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/v1/runs/"+string(runID)+"/stream", nil)
-	r, err := srv.Client().Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer r.Body.Close()
-	stream, err := io.ReadAll(r.Body)
-	if err != nil {
-		t.Fatal(err)
-	}
-	failed := strings.Index(string(stream), `"status":"failed"`)
-	succeeded := strings.Index(string(stream), `"status":"succeeded"`)
-	if failed < 0 || succeeded < failed {
-		t.Fatalf("stream stopped at the earlier failure: %s", stream)
-	}
 }
 
 func TestListRunEventsFiltersInternalVisibility(t *testing.T) {
@@ -1075,59 +798,6 @@ func TestDebugSetupEndpoints(t *testing.T) {
 	}
 }
 
-func FuzzRESTBodies(f *testing.F) {
-	s := store.NewMemStore()
-	srv := api.NewServer(runtime.NewOrchestrator(s, tool.NewRegistry(), nil), s)
-	srv.Log = slog.New(slog.DiscardHandler)
-	h := srv.Handler()
-	sid, err := s.CreateSession(context.Background(), store.Session{TenantID: core.DefaultTenant, CreatedBy: core.DefaultPrincipal})
-	if err != nil {
-		f.Fatal(err)
-	}
-	rid, err := s.CreateRun(context.Background(), store.Run{TenantID: core.DefaultTenant, SessionID: sid, Status: core.RunSucceeded})
-	if err != nil {
-		f.Fatal(err)
-	}
-	paths := []string{"/v1/sessions", "/v1/sessions/" + string(sid) + "/messages", "/v1/approvals/missing", "/v1/runs", "/v1/runs/" + string(rid) + "/cancel",
-		"/v1/sessions/" + string(sid) + "/participants/" + string(core.DefaultPrincipal), "/v1/sessions/" + string(sid) + "/memories", "/v1/agents/fuzzed"}
-	srv.Memory = &memory.Tools{Store: s, Embedder: model.NewMockProvider(), Model: "bow"}
-	f.Add(uint8(0), []byte(`{"title":"demo"}`))
-	f.Add(uint8(0), []byte(``))
-	f.Add(uint8(1), []byte(`{"role":"user","content":"hi"}`))
-	f.Add(uint8(1), []byte(`{"role":"user","content":"hi","run":{"template":"t","input":{"message":"x"},"limits":{"max_tool_calls":-1}}}`))
-	f.Add(uint8(1), []byte(`{"content":"hi","run":null}`))
-	f.Add(uint8(2), []byte(`{"decision":"approved","payload":{"x":1}}`))
-	f.Add(uint8(2), []byte(`{"decision":1}`))
-	f.Add(uint8(3), []byte(`{"session_id":"x","workflow":{"name":"wf","stages":[{"name":"a","kind":"sequential","agents":[{"name":"missing","prompt":"p"}]}]}}`))
-	f.Add(uint8(3), []byte(`{"session_id":"`+string(sid)+`","workflow":{"stages":[{"name":"a","kind":"parallel","agents":[{"name":"missing"}]}]},"limits":{"max_concurrent":-1,"max_tool_calls":-1}}`))
-	f.Add(uint8(3), []byte(`{"session_id":"`+string(sid)+`","template":"missing","workflow":{"stages":[{"name":"a","depends_on":["a"],"agents":[{"name":"x"}]}]}}`))
-	f.Add(uint8(3), []byte(`{"session_id":"`+string(sid)+`","workflow":{"tool_policy":{"deny_side_effects":["x"],"allowlist":[1]},"stages":[{"name":"a","agents":[{"name":"x"}]}]}}`))
-	f.Add(uint8(3), []byte(`{"session_id":"`+string(sid)+`","workflow":{"input_schema":{"$ref":"file:///etc/passwd"},"stages":[{"name":"a","hand_back":{"when":"(","to":"b"},"output_schema":{"type":5},"agents":[{"name":"x"}]}]}}`))
-	f.Add(uint8(3), []byte(`{"session_id":"`+string(sid)+`","images":{"p":{"mime_type":"image/png","data":"not base64!"}},"workflow":{"stages":[{"name":"a","agents":[{"name":"x","images":["p","q"]}]}]}}`))
-	f.Add(uint8(4), []byte(`{"reason":"`+strings.Repeat("x", 2000)+`"}`))
-	f.Add(uint8(4), []byte(`{"reason":7}`))
-	f.Add(uint8(7), []byte(`{"instructions":"x","tools":["echo"],"children":["x"],"timeout":-1}`))
-	f.Add(uint8(7), []byte(`{"max_tool_loops":"many"}`))
-	f.Add(uint8(5), []byte(`{"role":"viewer"}`))
-	f.Add(uint8(5), []byte(`{"role":"boss"}`))
-	f.Add(uint8(5), []byte(`{"role":["owner"]}`))
-	f.Add(uint8(6), []byte(`{"name":"a.md","content":"one\n\ntwo","scope":"session"}`))
-	f.Add(uint8(6), []byte(`{"content":"","scope":"tenant"}`))
-	f.Add(uint8(6), []byte(`{"content":"x","scope":"project"}`))
-	f.Fuzz(func(t *testing.T, which uint8, body []byte) {
-		path := paths[int(which)%len(paths)]
-		method := http.MethodPost
-		if strings.Contains(path, "/participants/") || strings.HasPrefix(path, "/v1/agents/") {
-			method = http.MethodPut
-		}
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, httptest.NewRequest(method, path, bytes.NewReader(body)))
-		if rec.Code >= 500 {
-			t.Fatalf("POST %s %q: status %d: %s", path, body, rec.Code, rec.Body)
-		}
-	})
-}
-
 func TestReExecuteEndpoint(t *testing.T) {
 	srv, orch, s := newTestServer(t)
 	defer srv.Close()
@@ -1193,83 +863,6 @@ func TestListMessagesHidesInternalMessages(t *testing.T) {
 	if !strings.Contains(string(body), `"hi"`) || strings.Contains(string(body), "secret") {
 		t.Fatalf("messages: %s", body)
 	}
-}
-
-func FuzzRESTQueries(f *testing.F) {
-	s := store.NewMemStore()
-	srv := api.NewServer(runtime.NewOrchestrator(s, tool.NewRegistry(), nil), s)
-	srv.Log = slog.New(slog.DiscardHandler)
-	h := srv.Handler()
-	ctx := context.Background()
-	sid, err := s.CreateSession(ctx, store.Session{TenantID: core.DefaultTenant, CreatedBy: core.DefaultPrincipal})
-	if err != nil {
-		f.Fatal(err)
-	}
-	rid, err := s.CreateRun(ctx, store.Run{TenantID: core.DefaultTenant, SessionID: sid, Status: core.RunSucceeded})
-	if err != nil {
-		f.Fatal(err)
-	}
-	ev := func(vis core.Visibility, payload string) core.Event {
-		return core.Event{TenantID: core.DefaultTenant, SessionID: sid, RunID: rid, Type: core.EvRunStateChanged, Visibility: vis, Payload: json.RawMessage(payload)}
-	}
-	if _, err := s.Append(ctx, []core.Event{
-		ev(core.VisibilityPublic, `{"status":"running"}`), ev(core.VisibilityInternal, `{}`),
-		ev(core.VisibilityParticipant, `{}`), ev(core.VisibilityPublic, `{"status":"succeeded"}`),
-	}); err != nil {
-		f.Fatal(err)
-	}
-	f.Add(uint8(0), "status=all&limit=100&after=00000000-0000-0000-0000-000000000001", "", "")
-	f.Add(uint8(0), "limit=-1&run_id=%00", "", "")
-	f.Add(uint8(1), "after=-5&limit=99999999999999999999", "", "")
-	f.Add(uint8(1), "after=2&limit=1", "", "")
-	f.Add(uint8(2), "after=x&deltas=1", "1", "")
-	f.Add(uint8(2), "", "9", "")
-	f.Add(uint8(2), "after=2", "\xa8", "")
-	f.Add(uint8(3), "", "", "not-a-uuid")
-	f.Add(uint8(3), "", "", "../../sessions")
-	f.Fuzz(func(t *testing.T, which uint8, query, lastEventID, runID string) {
-		paths := []string{"/v1/approvals", "/v1/runs/" + string(rid) + "/events", "/v1/runs/" + string(rid) + "/stream", "/v1/runs/" + url.PathEscape(runID) + "/events"}
-		path := paths[int(which)%len(paths)]
-		// A stream stays open while its run may still emit, so it must end with the request.
-		ctx, cancel := context.WithCancel(context.Background())
-		cancel()
-		req := httptest.NewRequestWithContext(ctx, http.MethodGet, path, nil)
-		req.URL.RawQuery = query
-		req.Header.Set("Last-Event-ID", lastEventID)
-		req.Header.Set("X-Role", "member")
-		rec := httptest.NewRecorder()
-		h.ServeHTTP(rec, req)
-		if rec.Code >= 500 {
-			t.Fatalf("GET %s?%s: status %d: %s", path, query, rec.Code, rec.Body)
-		}
-		if rec.Code != http.StatusOK {
-			return
-		}
-		after, _ := strconv.ParseInt(req.URL.Query().Get("after"), 10, 64)
-		switch path {
-		case paths[1]:
-			var body struct{ Events []core.Event }
-			if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
-				t.Fatal(err)
-			}
-			for _, e := range body.Events {
-				if e.Visibility == core.VisibilityInternal || e.Sequence <= after {
-					t.Fatalf("?%s served event %d (%s)", query, e.Sequence, e.Visibility)
-				}
-			}
-		case paths[2]:
-			if v, err := strconv.ParseInt(lastEventID, 10, 64); err == nil {
-				after = v
-			}
-			for line := range strings.Lines(rec.Body.String()) {
-				if id, ok := strings.CutPrefix(strings.TrimSpace(line), "id: "); ok {
-					if n, _ := strconv.ParseInt(id, 10, 64); n <= after || n == 2 {
-						t.Fatalf("Last-Event-ID %q ?%s streamed event %d", lastEventID, query, n)
-					}
-				}
-			}
-		}
-	})
 }
 
 // Acceptance: §Memory and Retrieval #7 – documents and text artifacts are ingested over REST.

@@ -1,0 +1,481 @@
+package runtime
+
+import (
+	"cmp"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/santhosh-tekuri/jsonschema/v6"
+	"go.opentelemetry.io/otel/attribute"
+
+	"github.com/nvcnvn/agent-loop/core"
+	"github.com/nvcnvn/agent-loop/model"
+	"github.com/nvcnvn/agent-loop/policy"
+	"github.com/nvcnvn/agent-loop/store"
+	"github.com/nvcnvn/agent-loop/tool"
+)
+
+func (o *Orchestrator) runParallelStage(ctx context.Context, runID core.RunID, in StartRunInput, p *plan, i int, vars map[string]string, feedback string) (string, error) {
+	stage := p.stages[i]
+	prompts := make([]string, len(stage.Agents))
+	for j, step := range stage.Agents {
+		prompts[j] = render(step.Prompt, in.Input, vars, feedback)
+	}
+	if err := o.Budget.Reserve(runID, core.Usage{SubAgents: int64(in.reuse.toRun(stage.Name, stage.Agents, prompts))}); err != nil {
+		return "", err
+	}
+
+	type result struct {
+		idx int
+		out string
+		err error
+	}
+	gctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	results := make(chan result, len(stage.Agents))
+	sem := make(chan struct{}, in.Limits.MaxConcurrent)
+	var wg sync.WaitGroup
+	for j, step := range stage.Agents {
+		wg.Go(func() {
+			select {
+			case sem <- struct{}{}:
+			case <-gctx.Done():
+				results <- result{idx: j, err: gctx.Err()}
+				return
+			}
+			defer func() { <-sem }()
+			out, err := o.runAgentStep(gctx, runID, in, p, i, step, prompts[j], true)
+			results <- result{idx: j, out: out, err: err}
+		})
+	}
+	go func() {
+		wg.Wait()
+		close(results)
+	}()
+
+	policy := stage.FailurePolicy
+	if policy == "" {
+		policy = FailFast
+	}
+	collected := make([]result, 0, len(stage.Agents))
+	failures := 0
+	var stageErr error
+	for r := range results {
+		collected = append(collected, r)
+		if r.err == nil || stageErr != nil {
+			continue
+		}
+		failures++
+		switch {
+		case policy == FailFast, errors.Is(r.err, errPaused):
+			stageErr = r.err
+		case policy == Quorum && failures > len(stage.Agents)-stage.Quorum:
+			stageErr = fmt.Errorf("stage %q: %d of %d agents failed, so fewer than the quorum of %d can succeed: %w", stage.Name, failures, len(stage.Agents), stage.Quorum, r.err)
+		default:
+			continue
+		}
+		cancel()
+	}
+	if stageErr != nil {
+		return "", stageErr
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	sort.Slice(collected, func(i, j int) bool { return collected[i].idx < collected[j].idx })
+
+	var firstErr error
+	parts := make([]string, 0, len(collected))
+	for _, r := range collected {
+		if r.err != nil {
+			firstErr = cmp.Or(firstErr, r.err)
+			continue
+		}
+		parts = append(parts, fmt.Sprintf("%s=%s", stage.Agents[r.idx].Name, r.out))
+		vars[stage.Name+"."+stage.Agents[r.idx].Name] = r.out
+	}
+	if policy == WaitAll && firstErr != nil || len(parts) == 0 {
+		return "", firstErr
+	}
+	return strings.Join(parts, "\n"), nil
+}
+
+// inputImageKind is the artifact kind that stores a run's input images.
+const inputImageKind = "input_image"
+
+// taskSpec is one agent task: a workflow step, or a task a parent task delegated.
+type taskSpec struct {
+	stage     string
+	agent     Agent
+	prompt    string
+	images    []model.Image
+	parent    core.TaskID
+	spawnedBy core.PrincipalID // the delegating agent; empty for a stage task
+	depth     int
+	retry     RetryPolicy
+	schema    *jsonschema.Schema
+	rawSchema json.RawMessage
+}
+
+// runAgentStep runs a stage's agent step; reserved means the caller has
+// already reserved the sub-agent budget for its first attempt.
+func (o *Orchestrator) runAgentStep(ctx context.Context, runID core.RunID, in StartRunInput, p *plan, i int, step AgentStep, prompt string, reserved bool) (string, error) {
+	agent, ok := in.agents[step.Name]
+	if !ok {
+		return "", fmt.Errorf("unknown agent: %s", step.Name)
+	}
+	stage := p.stages[i]
+	var images []model.Image
+	for _, name := range step.Images {
+		images = append(images, in.Images[name])
+	}
+	return o.runTask(ctx, runID, in, taskSpec{
+		stage:     stage.Name,
+		agent:     agent,
+		prompt:    prompt,
+		images:    images,
+		retry:     stage.Retry,
+		schema:    p.output[i],
+		rawSchema: stage.OutputSchema,
+	}, reserved)
+}
+
+// runTask runs spec, or reuses the output of a run it resumes, retrying as
+// spec.retry allows. Every attempt is a task that counts as a sub-agent.
+func (o *Orchestrator) runTask(ctx context.Context, runID core.RunID, in StartRunInput, spec taskSpec, reserved bool) (string, error) {
+	if out, ok := in.reuse.take(spec.stage, spec.agent.Name, spec.prompt); ok {
+		return out, nil
+	}
+	if !reserved {
+		if err := o.Budget.ReserveSubAgent(runID); err != nil {
+			return "", err
+		}
+	}
+	backoff := spec.retry.Backoff
+	for attempt := 1; ; attempt++ {
+		out, taskID, err := o.attemptTask(ctx, runID, in, spec, attempt)
+		if err == nil {
+			return out, nil
+		}
+		retry := spec.retries(ctx, attempt, err)
+		if retry {
+			if stalled, n := o.LoopDet.ObserveRetry(runID); stalled {
+				storm := fmt.Errorf("%w: %d retries within %s, the last after: %w", errLoopDetected, n, o.LoopDet.RetryWindow, err)
+				if lerr := o.onLoop(ctx, in.TenantID, in.SessionID, runID, "", "", map[string]any{"kind": "retry_storm", "retries": n, "agent": spec.agent.Name}, storm); lerr != nil {
+					retry, err = false, lerr
+				}
+			}
+		}
+		if retry {
+			if rerr := o.Budget.ReserveSubAgent(runID); rerr != nil {
+				retry, err = false, rerr
+			}
+		}
+		if taskID != "" && ctx.Err() == nil {
+			o.recordError(ctx, in, runID, taskID, core.VisibilityInternal, err, map[string]any{
+				"scope": "task", "agent": spec.agent.Name, "stage": spec.stage, "attempt": attempt, "will_retry": retry,
+			})
+		}
+		if !retry {
+			return "", err
+		}
+		o.Metrics.Add("agentloop_task_retries_total", 1, "agent", spec.agent.Name)
+		o.systemEvent(ctx, in, runID, "", map[string]any{
+			"event": "task_retry_scheduled", "agent": spec.agent.Name, "stage": spec.stage,
+			"attempt": attempt + 1, "error": err.Error(),
+		})
+		select {
+		case <-ctx.Done():
+			o.Budget.Release(runID, core.Usage{SubAgents: 1})
+			return "", ctx.Err()
+		case <-time.After(backoff):
+		}
+		backoff *= 2
+	}
+}
+
+// retries reports whether a failed attempt is retried.
+func (spec taskSpec) retries(ctx context.Context, attempt int, err error) bool {
+	return attempt < spec.retry.MaxAttempts && ctx.Err() == nil && !errors.Is(err, core.ErrBudgetExceeded) && !errors.Is(err, model.ErrUnsupported) &&
+		!errors.Is(err, errLoopDetected) && !errors.Is(err, core.ErrPolicyDenied)
+}
+
+func (o *Orchestrator) attemptTask(ctx context.Context, runID core.RunID, in StartRunInput, spec taskSpec, attempt int) (string, core.TaskID, error) {
+	taskID, err := o.Store.CreateTask(ctx, store.Task{
+		TenantID:     in.TenantID,
+		RunID:        runID,
+		ParentTaskID: spec.parent,
+		AgentName:    spec.agent.Name,
+		Status:       core.TaskRunning,
+		Depth:        spec.depth,
+		Attempt:      attempt,
+		Input:        mustJSON(map[string]any{"prompt": spec.prompt, "stage": spec.stage}),
+	})
+	if err != nil {
+		o.Budget.Release(runID, core.Usage{SubAgents: 1})
+		return "", "", err
+	}
+	o.setTaskActor(runID, taskID, core.AgentPrincipal(spec.agent.Name))
+	o.emit(ctx, core.Event{
+		TenantID:      in.TenantID,
+		SessionID:     in.SessionID,
+		RunID:         runID,
+		TaskID:        taskID,
+		Type:          core.EvTaskSpawned,
+		Visibility:    core.VisibilityInternal,
+		ActorID:       cmp.Or(spec.spawnedBy, core.SystemPrincipal),
+		ParentEventID: o.spawnedEvent(runID, spec.parent),
+		Payload: mustJSON(map[string]any{
+			"agent": spec.agent.Name, "stage": spec.stage, "prompt": spec.prompt,
+			"parent_task_id": spec.parent, "depth": spec.depth, "attempt": attempt,
+		}),
+	})
+	ctx, span := o.startSpan(ctx, "task "+spec.agent.Name,
+		attribute.String("agentloop.task_id", string(taskID)),
+		attribute.String("agentloop.parent_task_id", string(spec.parent)),
+		attribute.String("agentloop.stage", spec.stage),
+		attribute.Int("agentloop.depth", spec.depth),
+		attribute.Int("agentloop.attempt", attempt))
+	actx := ctx
+	if spec.agent.Timeout > 0 {
+		var cancel context.CancelFunc
+		actx, cancel = context.WithTimeout(ctx, spec.agent.Timeout)
+		defer cancel()
+	}
+	out, err := o.agentLoop(actx, runID, in, spec, taskID)
+	if err != nil && actx.Err() != nil && ctx.Err() == nil {
+		err = fmt.Errorf("agent %s timed out after %s: %w", spec.agent.Name, spec.agent.Timeout, context.DeadlineExceeded)
+	}
+	o.endSpan(span, err)
+	if err != nil {
+		return "", taskID, o.failTask(ctx, in.TenantID, taskID, err)
+	}
+	return out, taskID, nil
+}
+
+// agentLoop calls the model and the tools it asks for until the model answers.
+func (o *Orchestrator) agentLoop(ctx context.Context, runID core.RunID, in StartRunInput, spec taskSpec, taskID core.TaskID) (string, error) {
+	agent := spec.agent
+	messages := []model.Message{}
+	if agent.Instructions != "" {
+		messages = append(messages, model.Message{Role: model.RoleSystem, Content: agent.Instructions})
+	}
+	messages = append(messages, in.history...)
+	messages = append(messages, model.Message{Role: model.RoleUser, Content: spec.prompt, Images: spec.images})
+	loopStart := len(messages)
+
+	toolSpecs := []model.ToolSpec{}
+	allowed := map[string]allowedTool{}
+	policies := o.toolPolicies(in)
+	for _, name := range agent.Tools {
+		if name == delegateTool || name == askHumanTool {
+			continue
+		}
+		reg, slot, ok := o.registryFor(in.TenantID, name)
+		if !ok {
+			continue
+		}
+		def, exec, _ := reg.Get(name)
+		ok2, requiresApproval, reason := policy.AuthorizeAll(def, policies...)
+		if !ok2 {
+			o.systemEvent(ctx, in, runID, taskID, map[string]any{"event": "tool_denied", "tool": def.Name, "reason": reason})
+			continue
+		}
+		at := allowedTool{def: def, reg: reg, exec: exec, slot: slot, requiresApproval: requiresApproval && !o.skipApprovals, approvalReason: reason}
+		for _, p := range policies {
+			if b, ok := p.Budgets[def.Name]; ok {
+				at.budgets = append(at.budgets, b)
+			}
+			if d, ok := p.Timeouts[def.Name]; ok && (at.def.Timeout <= 0 || d < at.def.Timeout) {
+				at.def.Timeout = d
+			}
+		}
+		allowed[def.Name] = at
+		toolSpecs = append(toolSpecs, model.ToolSpec{
+			Name:        def.Name,
+			Description: def.Description,
+			InputSchema: def.InputSchema,
+		})
+	}
+	builtins := map[string]tool.Executor{}
+	if agent.AskHuman {
+		toolSpecs = append(toolSpecs, askHumanSpec)
+		builtins[askHumanTool] = o.askHuman(in, runID, taskID)
+		if o.replayTools != nil {
+			builtins[askHumanTool] = o.replayTools
+		}
+	}
+	hasChild := slices.ContainsFunc(agent.Children, func(c string) bool { _, ok := in.agents[c]; return ok })
+	if hasChild && spec.depth < in.Limits.MaxDepth {
+		toolSpecs = append(toolSpecs, delegateSpec(agent, in.agents))
+		builtins[delegateTool] = tool.ExecutorFunc(func(ctx context.Context, call tool.Call) (tool.Result, error) {
+			var req struct {
+				Agent string `json:"agent"`
+				Task  string `json:"task"`
+			}
+			if err := json.Unmarshal(call.Input, &req); err != nil {
+				return tool.Result{}, err
+			}
+			child, ok := in.agents[req.Agent]
+			if !ok || !slices.Contains(agent.Children, req.Agent) {
+				return tool.Result{}, fmt.Errorf("%w: %s may not delegate to %q", core.ErrPolicyDenied, agent.Name, req.Agent)
+			}
+			scope := "delegate:" + string(taskID)
+			if stalled, n := o.LoopDet.ObserveReply(runID, scope, req.Agent+" "+req.Task); stalled {
+				err := fmt.Errorf("%w: agent %s delegated %d near-identical tasks", errLoopDetected, agent.Name, n)
+				if err := o.onLoop(ctx, in.TenantID, in.SessionID, runID, taskID, scope, map[string]any{"kind": "repeated_delegation", "agent": agent.Name, "count": n}, err); err != nil {
+					return tool.Result{}, err
+				}
+			}
+			out, err := o.runTask(ctx, runID, in, taskSpec{
+				stage: spec.stage, agent: child, prompt: req.Task, parent: taskID, spawnedBy: core.AgentPrincipal(agent.Name), depth: spec.depth + 1,
+			}, false)
+			if err != nil {
+				return tool.Result{}, err
+			}
+			return tool.Result{Output: mustJSON(map[string]string{"agent": req.Agent, "answer": out})}, nil
+		})
+	}
+
+	if len(spec.images) > 0 || len(toolSpecs) > 0 {
+		caps, err := agent.Provider.Capabilities(ctx, agent.Model)
+		if err != nil {
+			return "", fmt.Errorf("%w capabilities: %w", errModelCall, err)
+		}
+		if len(spec.images) > 0 && !caps.Vision {
+			return "", fmt.Errorf("agent %s: model %s does not accept images: %w", agent.Name, agent.Model, model.ErrUnsupported)
+		}
+		if len(toolSpecs) > 0 && !caps.ToolCalling {
+			return "", fmt.Errorf("agent %s: model %s does not call tools: %w", agent.Name, agent.Model, model.ErrUnsupported)
+		}
+	}
+
+	for range agent.MaxToolLoops {
+		var err error
+		if messages, err = o.compactTask(ctx, in, runID, taskID, spec.prompt, messages, loopStart); err != nil {
+			return "", fmt.Errorf("compact task: %w", err)
+		}
+		resp, err := o.modelCall(ctx, runID, in, taskID, agent, model.ChatRequest{
+			Messages:       messages,
+			Tools:          toolSpecs,
+			ResponseSchema: spec.rawSchema,
+		})
+		if err != nil {
+			return "", err
+		}
+		messages = append(messages, resp.Message)
+		if len(resp.ToolCalls) > 0 {
+			toolMessages, err := o.runToolCalls(ctx, in.TenantID, in.SessionID, runID, taskID, resp.ToolCalls, allowed, builtins, in.Limits.MaxConcurrent)
+			if err != nil {
+				return "", err
+			}
+			messages = append(messages, toolMessages...)
+			continue
+		}
+		content := resp.Message.Content
+		if spec.schema != nil {
+			if err := validateJSON(spec.schema, content); err != nil {
+				o.systemEvent(ctx, in, runID, taskID, map[string]any{"event": "output_rejected", "agent": agent.Name, "error": err.Error()})
+				if stalled, count := o.LoopDet.ObserveReply(runID, string(taskID), content); stalled {
+					err := fmt.Errorf("%w: agent %s gave %d near-identical rejected answers", errLoopDetected, agent.Name, count)
+					if err := o.onLoop(ctx, in.TenantID, in.SessionID, runID, taskID, string(taskID), map[string]any{"kind": "rejected_answers", "agent": agent.Name, "replies": count}, err); err != nil {
+						return "", err
+					}
+				}
+				messages = append(messages, model.Message{
+					Role:    model.RoleUser,
+					Content: "Your answer does not match the required output schema: " + err.Error() + "\nReply with only a JSON document that matches it.",
+				})
+				continue
+			}
+		}
+		o.completeTask(ctx, in, runID, taskID, agent.Name, content)
+		return content, nil
+	}
+	return "", fmt.Errorf("agent %s exceeded MaxToolLoops=%d", agent.Name, agent.MaxToolLoops)
+}
+
+func (o *Orchestrator) completeTask(ctx context.Context, in StartRunInput, runID core.RunID, taskID core.TaskID, agent, content string) {
+	o.emit(ctx, core.Event{
+		TenantID:   in.TenantID,
+		SessionID:  in.SessionID,
+		RunID:      runID,
+		TaskID:     taskID,
+		Type:       core.EvAgentMessage,
+		Visibility: core.VisibilityPublic,
+		Payload:    mustJSON(map[string]any{"agent": agent, "content": content}),
+	})
+	o.logErr(ctx, "add message", o.Store.AddMessage(ctx, store.MessageProjection{
+		SessionID:  in.SessionID,
+		RunID:      runID,
+		Role:       "assistant:" + agent,
+		Visibility: core.VisibilityPublic,
+		Content:    content,
+	}), "run_id", runID)
+	o.logErr(ctx, "update task", o.Store.UpdateTask(ctx, store.Task{
+		ID:        taskID,
+		TenantID:  in.TenantID,
+		RunID:     runID,
+		AgentName: agent,
+		Status:    core.TaskCompleted,
+		Output:    mustJSON(map[string]any{"content": content}),
+	}), "run_id", runID, "task_id", taskID)
+	o.emit(ctx, core.Event{
+		TenantID:   in.TenantID,
+		SessionID:  in.SessionID,
+		RunID:      runID,
+		TaskID:     taskID,
+		Type:       core.EvTaskCompleted,
+		Visibility: core.VisibilityInternal,
+		Payload:    mustJSON(map[string]any{"agent": agent}),
+	})
+}
+
+// delegateTool is the built-in tool an agent with children calls to hand
+// them tasks. It is also its tool ID, which no registered tool can have.
+const delegateTool = "delegate"
+
+func delegateSpec(agent Agent, agents map[string]Agent) model.ToolSpec {
+	desc := "Give a task to another agent and get its answer. The agents you can give tasks to:"
+	var present []string
+	for _, name := range agent.Children {
+		if _, ok := agents[name]; !ok {
+			continue
+		}
+		present = append(present, name)
+		desc += "\n- " + name
+		if role := agents[name].Role; role != "" {
+			desc += ": " + role
+		}
+	}
+	return model.ToolSpec{
+		Name:        delegateTool,
+		Description: desc,
+		InputSchema: mustJSON(map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"agent": map[string]any{"type": "string", "enum": present},
+				"task":  map[string]any{"type": "string", "description": "everything the agent needs to know to do the task"},
+			},
+			"required": []string{"agent", "task"},
+		}),
+	}
+}
+
+func (o *Orchestrator) failTask(ctx context.Context, tenant core.TenantID, taskID core.TaskID, err error) error {
+	ctx = context.WithoutCancel(ctx)
+	o.logErr(ctx, "update task", o.Store.UpdateTask(ctx, store.Task{
+		ID:       taskID,
+		TenantID: tenant,
+		Status:   core.TaskFailed,
+		Error:    err.Error(),
+	}), "task_id", taskID)
+	return err
+}
