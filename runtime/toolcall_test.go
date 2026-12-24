@@ -495,6 +495,9 @@ func TestToolSecretsAreRedacted(t *testing.T) {
 	if _, err := runWorkflow(t, orch, runtime.StartRunInput{SessionID: sid, Workflow: runtime.Workflow{Stages: []runtime.Stage{{Name: "s", Agents: []runtime.AgentStep{{Name: "ag", Prompt: "x"}}}}}}); err != nil {
 		t.Fatal(err)
 	}
+	if err := orch.Shutdown(t.Context()); err != nil { // the run's last lines come after its result
+		t.Fatal(err)
+	}
 	if !strings.Contains(logs.String(), "crm rejected token [REDACTED]") || strings.Contains(logs.String(), "tok-9f8e7d6c") {
 		t.Fatalf("logs: %s", logs.String())
 	}

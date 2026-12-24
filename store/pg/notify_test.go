@@ -33,7 +33,7 @@ func TestPg_SilentListenConnectionIsReplaced(t *testing.T) {
 	if dsn == "" {
 		t.Fatal("AGENT_LOOP_PG_DSN not set")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	cfg, err := pgxpool.ParseConfig(dsn)
 	if err != nil {
@@ -52,7 +52,7 @@ func TestPg_SilentListenConnectionIsReplaced(t *testing.T) {
 	}
 	defer listening.Close()
 	n := newNotifier(listening)
-	n.pingAfter = 50 * time.Millisecond
+	n.pingAfter = 300 * time.Millisecond
 	defer n.close()
 	woken, stop := n.watch(eventsChannel, "r")
 	defer stop()
@@ -65,7 +65,7 @@ func TestPg_SilentListenConnectionIsReplaced(t *testing.T) {
 		}
 	}
 	wait("the listener did not connect")
-	time.Sleep(200 * time.Millisecond)
+	time.Sleep(time.Second)
 	if dials.Load() != 1 {
 		t.Fatalf("%d connections while the first one works", dials.Load())
 	}

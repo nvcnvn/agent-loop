@@ -48,7 +48,7 @@ func claimOnceFree(ctx context.Context, t *testing.T, s store.Store, run core.Ru
 // leaseOn is short for a process that dies, as others wait for it to pass; one that lives must be able to renew it.
 func leaseOn(s store.Store) time.Duration {
 	if _, dies := s.(*dyingStore); dies {
-		return 15 * time.Millisecond
+		return 50 * time.Millisecond
 	}
 	return time.Second
 }

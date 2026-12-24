@@ -310,8 +310,7 @@ func TestFailedReadWhileWaitingIsTriedAgain(t *testing.T) {
 func TestClockRunsWhileAnythingWorks(t *testing.T) {
 	ctx, cancel := waitCtx()
 	defer cancel()
-	s, e := store.NewMemStore(), &effects{refunds: map[string]int{}}
-	reg := e.registry(t)
+	reg := (&effects{refunds: map[string]int{}}).registry(t)
 	if err := reg.Register(core.ToolDefinition{ID: "hang", Name: "hang", Concurrency: core.ConcurrencyParallelIsolatedWrite}, tool.ExecutorFunc(func(ctx context.Context, _ tool.Call) (tool.Result, error) {
 		<-ctx.Done()
 		return tool.Result{}, ctx.Err()
@@ -326,6 +325,7 @@ func TestClockRunsWhileAnythingWorks(t *testing.T) {
 		})}},
 	} {
 		t.Run(name, func(t *testing.T) {
+			s := store.NewMemStore()
 			o := orchestrator(s, reg, agents...)
 			o.Policy.ApprovalRequired = []string{"email"}
 			stage := runtime.Stage{Name: "s", Kind: runtime.StageParallel}

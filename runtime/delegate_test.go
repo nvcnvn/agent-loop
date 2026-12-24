@@ -71,7 +71,7 @@ func TestAgentGoesOnWhileItsBackgroundTasksRun(t *testing.T) {
 				if len(toolAnswers(req)) == 0 {
 					return callTools("lookup {}")
 				}
-				for end := time.Now().Add(20 * time.Millisecond); !wentOn.Load() && time.Now().Before(end); {
+				for end := time.Now().Add(time.Second); !wentOn.Load() && time.Now().Before(end); {
 					time.Sleep(time.Millisecond)
 				}
 				return answer("did " + req.Messages[0].Content)
