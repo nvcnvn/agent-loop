@@ -252,8 +252,10 @@ go test -tags=rest -count=1 ./api
 ## Continuous integration
 
 [`.github/workflows/ci.yml`](.github/workflows/ci.yml) runs
-`go vet`, `go build`, `go test -race -count=1 ./...`, and the example
-workflow on every push and PR.
+[`scripts/check.sh`](scripts/check.sh) on every push to main and every PR; run it
+before a commit. It covers formatting, vet, staticcheck, which package may import
+which, file sizes, known vulnerabilities, the race-enabled tests, the example
+workflow and the Postgres tests.
 
 ## Gaps closed vs the original docs
 

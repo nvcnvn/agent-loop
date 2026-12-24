@@ -1,6 +1,6 @@
 ---
 name: testing
-description: How to test agent-loop. Covers which tier a test belongs in (unit, fuzz, fixture-replayed scenario, live Docker integration), how to record model fixtures with a small local model, and the commands for each tier. Use when writing or changing tests, adding a scenario, re-recording fixtures, fixing a bug (regression test first), or when asked how to run the slow integration tests.
+description: How to test agent-loop. Covers which tier a test belongs in (unit, fuzz, fixture-replayed scenario, live Docker integration), whether to write the test first or spike, which cases matter most, how to record model fixtures with a small local model, and the commands for each tier. Use when writing or changing tests, adding a scenario, re-recording fixtures, fixing a bug (regression test first), or when asked how to run the slow integration tests.
 ---
 
 # Testing agent-loop
@@ -10,6 +10,46 @@ reaches it as recorded fixtures; live services are opt-in through build tags
 or the `-record` flag. Tests that call a paid API are named `TestLive*` and
 skip unless `ALLOW_PAID_LLM=1` (`make test-paid` sets it and loads `.env`);
 keep them few and short, since every run costs money.
+
+A test documents a contract. If you can't state the contract yet, find it
+first (a spike), then prove it at the cheapest tier that can.
+
+## Classify the change
+
+Stop at the first "yes".
+
+1. **Does it depend on how a model, provider, MCP server, Postgres or client
+   behaves?** Observe the real thing first and keep what you saw as a fixture
+   or a `-tags=pg` test. What you only read in docs is unverified: say so.
+2. **Is the contract unclear**, or are you tuning a constant? Spike in the
+   scratchpad against real data. The output is a finding, not code: delete the
+   spike, or come back to this list and write its tests.
+3. **Is it pure logic with edge cases** (state machines, budgets, parsing,
+   ordering)? Write the table first; each row name is a sentence of the rule.
+4. **Is it wiring** (handlers, scheduler, recovery)? Drive it through the
+   orchestrator or `httptest`. No per-function tests for glue.
+5. **Is it a bug?** Reproduce it with a failing test at the lowest tier that
+   can, then fix it.
+6. **Trivial** (rename, log text, delegation)? The existing tests are enough.
+
+## Which cases to write first
+
+Stop when the next case wouldn't catch a realistic bug.
+
+1. **Restarts and lost leases.** Stop the process at each step, take the run
+   over, and check that no side effect happens twice and nothing stored is lost.
+2. **Failing dependencies.** The store, the model or a tool fails, times out or
+   answers garbage at that step; the run says so and never reports success.
+3. **Concurrency.** Two callers race for the same slot, approval or run; a
+   cancel arrives in the middle.
+4. **Safety.** Another tenant is refused, a secret never reaches the log or an
+   event, and a call that needs approval never runs without it.
+5. **Boundaries.** Empty, exactly at the limit, one past it, and unknown as
+   opposed to zero.
+6. **The happy path**, usually covered by the cases above.
+
+Skip getters, defaults, the standard library, exact wording of messages, and
+tests written only for coverage.
 
 ## Pick the tier
 
@@ -23,6 +63,14 @@ keep them few and short, since every run costs money.
 | Full REST/SSE stack | Integration | `api`, `-tags=rest` | `make test-stack-docker-ollama` |
 
 Rules:
+- Every test must be able to fail. When you write one for code that exists,
+  break the code once and watch it go red.
+- Don't sleep to wait for something: block on a channel, `Wait`, or poll a
+  stored condition with a deadline. A flaky test is a bug; fix it, don't retry.
+- A store behaviour both stores share is tested once, in `store/storetest`,
+  which runs against `MemStore` and Postgres.
+- Test names say the rule (`TestCancelQueuedRun`), so a reader learns the
+  contract from the test file.
 - Assert on stored events and results through the ports, not on internals.
   Use the scripted `model.MockProvider` and `store.MemStore`, never ad-hoc mocks.
 - A bug gets a failing test before the fix. For decoders, add the crashing
@@ -35,6 +83,7 @@ Rules:
 ## Commands
 
 ```sh
+scripts/check.sh           # everything CI runs; needed before a commit
 make test                  # unit + fuzz seeds + replayed scenarios, offline, -race
 make fuzz FUZZTIME=1m      # fuzz every Fuzz* target in turn
 make record-docker-ollama  # start Dockerized Ollama, pull the model, record scenarios
@@ -150,3 +199,8 @@ Adding a model: add it to `models`, then record all scenarios for it.
 A small model can fail a live run that is otherwise correct. Re-run once; if it
 keeps failing, tighten the agent instructions rather than loosening the
 assertions, and re-record the other models, whose requests then change too.
+
+## Before you report done
+
+Say what was verified and at which tier, what was only read, and which tiers
+did not run and why.

@@ -14,10 +14,11 @@ HOST_DOCKER_OLLAMA_URL ?= http://host.docker.internal:11434
 
 .DEFAULT_GOAL := help
 
-.PHONY: help test test-paid fuzz record-docker-ollama record-host-ollama record-openai pg-up pg-down ollama-up ollama-down stack-down api-local-docker-ollama api-local-host-ollama test-local test-stack-docker-ollama test-stack-host-ollama
+.PHONY: help check test test-paid fuzz record-docker-ollama record-host-ollama record-openai pg-up pg-down ollama-up ollama-down stack-down api-local-docker-ollama api-local-host-ollama test-local test-stack-docker-ollama test-stack-host-ollama
 
 help:
 	@printf '%s\n' \
+	  'check                    Everything CI runs; Postgres tests need AGENT_LOOP_PG_DSN' \
 	  'test                     Unit tests, fuzz seeds and fixture-replayed scenarios; no network' \
 	  'test-paid                Live tests against LLM_* from .env (ALLOW_PAID_LLM=1; costs money)' \
 	  'fuzz                     Fuzz every Fuzz* target for $(FUZZTIME) each' \
@@ -32,6 +33,9 @@ help:
 	  'pg-up                    Start Postgres for local runs on localhost:45432' \
 	  'ollama-up                Start Dockerized Ollama and pull $(OLLAMA_MODEL)' \
 	  'stack-down               Stop and remove the Compose test stack'
+
+check:
+	scripts/check.sh
 
 test:
 	go test -race -count=1 ./...

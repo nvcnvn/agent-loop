@@ -14,14 +14,10 @@ jobs:
         with:
           go-version: '1.27'
           cache: true
-      - name: Vet
-        run: go vet ./...
-      - name: Build
-        run: go build ./...
+      - name: Lint
+        run: scripts/check.sh lint
       - name: Test
-        run: go test -race -count=1 ./...
-      - name: Example workflow
-        run: go run ./cmd/example-workflow
+        run: scripts/check.sh test
 
   pg:
     runs-on: ubuntu-latest
@@ -47,7 +43,5 @@ jobs:
         with:
           go-version: '1.27'
           cache: true
-      - name: Vet (pg tag)
-        run: go vet -tags=pg ./...
       - name: Test (pg integration)
-        run: go test -tags=pg -race -count=1 ./store/pg/...
+        run: scripts/check.sh pg
