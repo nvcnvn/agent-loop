@@ -413,8 +413,9 @@ rules.
 A tool is a `core.ToolDefinition` and a `tool.Executor`, registered by name in a `tool.Registry`.
 The definition holds the name, version, description, input and output JSON Schema, idempotency
 hint, side-effect level, concurrency class, whether calls need approval, and a per-call timeout.
-Native Go tools are registered in Go (`tool.RegisterBuiltins` registers the demo tools). A tool
-registered without a side-effect level is `dangerous`, and without a concurrency class `serial`.
+Native Go tools are Go functions registered with `tool.Add`, which derives the input schema from the
+function's input type (`tool.RegisterBuiltins` registers the demo tools). A tool registered without
+a side-effect level is `dangerous`, and without a concurrency class `serial`.
 Registering a tool whose input schema does not compile, or references another document, fails.
 Every call's input is validated against the schema before it is approved or run; a call that does
 not match goes back to the model as a tool error naming the mismatch, and still counts toward the

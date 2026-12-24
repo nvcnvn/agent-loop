@@ -59,23 +59,11 @@ func schema(properties string, required ...string) json.RawMessage {
 // jsonTool registers a tool whose input decodes into In.
 func jsonTool[In any](t *testing.T, reg *tool.Registry, def core.ToolDefinition, fn func(In) (any, error)) {
 	t.Helper()
-	exec := tool.ExecutorFunc(func(_ context.Context, call tool.Call) (tool.Result, error) {
-		var in In
-		if err := json.Unmarshal(call.Input, &in); err != nil {
-			return tool.Result{}, fmt.Errorf("invalid input: %w", err)
-		}
-		out, err := fn(in)
-		if err != nil {
-			return tool.Result{}, err
-		}
-		raw, err := json.Marshal(out)
-		return tool.Result{Output: raw}, err
-	})
 	if def.Concurrency == "" {
 		def.Concurrency = core.ConcurrencyParallelRead
 		def.Idempotency = core.IdemIdempotent
 	}
-	if err := reg.Register(def, exec); err != nil {
+	if err := tool.Add(reg, def, func(_ context.Context, _ tool.Call, in In) (any, error) { return fn(in) }); err != nil {
 		t.Fatal(err)
 	}
 }

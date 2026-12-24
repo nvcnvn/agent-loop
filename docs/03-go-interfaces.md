@@ -534,6 +534,13 @@ func (r *Registry) Get(name string) (core.ToolDefinition, Executor, bool)
 func (r *Registry) List() []core.ToolDefinition
 func (r *Registry) CheckInput(name string, input json.RawMessage) error
 
+// Add registers a Go function as a tool. The input schema comes from In, whose fields
+// are required unless omitempty and described by a `jsonschema:"..."` tag, and refuses
+// any other field; def.InputSchema, when set, is used instead. A function that returns
+// a Result can also store artifacts and report a cost. The function gets the Call for
+// its idempotency key and secrets.
+func Add[In, Out any](r *Registry, def core.ToolDefinition, fn func(context.Context, Call, In) (Out, error)) error
+
 func CompileSchema(raw json.RawMessage) (*jsonschema.Schema, error)
 
 type Executor interface {

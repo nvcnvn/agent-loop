@@ -66,23 +66,18 @@ func (t Tools) withDefaults() Tools {
 // Register adds memory.save and memory.search to reg.
 func (t Tools) Register(reg *tool.Registry) error {
 	t = t.withDefaults()
-	if err := reg.Register(core.ToolDefinition{
+	return errors.Join(tool.Add(reg, core.ToolDefinition{
 		Name:        SaveTool,
 		Description: "Remember a fact, preference or decision for later conversations. Save one self-contained statement per call.",
-		InputSchema: json.RawMessage(`{"type":"object","properties":{"content":{"type":"string","description":"the statement to remember"}},"required":["content"]}`),
 		SideEffect:  core.SideWriteInternal,
 		Concurrency: core.ConcurrencyParallelIsolatedWrite,
-	}, tool.ExecutorFunc(t.save)); err != nil {
-		return err
-	}
-	return reg.Register(core.ToolDefinition{
+	}, t.save), tool.Add(reg, core.ToolDefinition{
 		Name:        SearchTool,
 		Description: "Search what was remembered in earlier conversations. Returns the closest memories with where they came from.",
-		InputSchema: json.RawMessage(`{"type":"object","properties":{"query":{"type":"string","description":"what to look for"}},"required":["query"]}`),
 		Idempotency: core.IdemIdempotent,
 		SideEffect:  core.SideNone,
 		Concurrency: core.ConcurrencyParallelRead,
-	}, tool.ExecutorFunc(t.search))
+	}, t.search))
 }
 
 // where is what a call's run is part of, which scopes its memories.
@@ -136,23 +131,26 @@ func (t Tools) embed(ctx context.Context, text string) ([]float32, error) {
 	return v[0], nil
 }
 
-func (t Tools) save(ctx context.Context, c tool.Call) (tool.Result, error) {
-	var in struct {
-		Content string `json:"content"`
-	}
-	if err := json.Unmarshal(c.Input, &in); err != nil {
-		return tool.Result{}, err
-	}
+type statement struct {
+	Content string `json:"content" jsonschema:"the statement to remember"`
+}
+
+type saved struct {
+	ID    string            `json:"saved"`
+	Scope store.MemoryScope `json:"scope"`
+}
+
+func (t Tools) save(ctx context.Context, c tool.Call, in statement) (saved, error) {
 	in.Content = strings.TrimSpace(in.Content)
 	if in.Content == "" {
-		return tool.Result{}, errors.New("content is empty")
+		return saved{}, errors.New("content is empty")
 	}
 	if len(in.Content) > t.MaxChars {
-		return tool.Result{}, fmt.Errorf("content is %d bytes; save at most %d", len(in.Content), t.MaxChars)
+		return saved{}, fmt.Errorf("content is %d bytes; save at most %d", len(in.Content), t.MaxChars)
 	}
 	w, err := t.scope(ctx, c)
 	if err != nil {
-		return tool.Result{}, err
+		return saved{}, err
 	}
 	m, err := scoped(store.Memory{
 		TenantID:   c.TenantID,
@@ -161,56 +159,57 @@ func (t Tools) save(ctx context.Context, c tool.Call) (tool.Result, error) {
 		Source:     store.MemorySource{RunID: c.RunID, SessionID: w.session, TaskID: c.TaskID, StepID: c.StepID},
 	}, t.WriteScope, w)
 	if err != nil {
-		return tool.Result{}, err
+		return saved{}, err
 	}
 	if m.Embedding, err = t.embed(ctx, in.Content); err != nil {
-		return tool.Result{}, err
+		return saved{}, err
 	}
 	id, err := t.Store.PutMemory(ctx, m)
 	if err != nil {
-		return tool.Result{}, err
+		return saved{}, err
 	}
-	out, _ := json.Marshal(map[string]any{"saved": id, "scope": m.Scope})
-	return tool.Result{Output: out}, nil
+	return saved{ID: id, Scope: m.Scope}, nil
 }
 
-func (t Tools) search(ctx context.Context, c tool.Call) (tool.Result, error) {
-	var in struct {
-		Query string `json:"query"`
-	}
-	if err := json.Unmarshal(c.Input, &in); err != nil {
-		return tool.Result{}, err
-	}
+type question struct {
+	Query string `json:"query" jsonschema:"what to look for"`
+}
+
+type found struct {
+	Content string             `json:"content"`
+	Score   float64            `json:"score"`
+	Scope   store.MemoryScope  `json:"scope"`
+	Source  store.MemorySource `json:"source"`
+	Saved   string             `json:"saved_at"`
+}
+
+type memories struct {
+	Memories []found `json:"memories"`
+}
+
+func (t Tools) search(ctx context.Context, c tool.Call, in question) (memories, error) {
 	if strings.TrimSpace(in.Query) == "" {
-		return tool.Result{}, errors.New("query is empty")
+		return memories{}, errors.New("query is empty")
 	}
 	w, err := t.scope(ctx, c)
 	if err != nil {
-		return tool.Result{}, err
+		return memories{}, err
 	}
 	vec, err := t.embed(ctx, in.Query)
 	if err != nil {
-		return tool.Result{}, err
+		return memories{}, err
 	}
 	hits, err := t.Store.SearchMemories(ctx, store.MemoryQuery{
 		TenantID: c.TenantID, Embedding: vec, EmbedModel: t.Model, SessionID: w.session, Project: w.project, Workflow: w.workflow, Limit: t.Limit,
 	})
 	if err != nil {
-		return tool.Result{}, err
+		return memories{}, err
 	}
-	type found struct {
-		Content string             `json:"content"`
-		Score   float64            `json:"score"`
-		Scope   store.MemoryScope  `json:"scope"`
-		Source  store.MemorySource `json:"source"`
-		Saved   string             `json:"saved_at"`
-	}
-	memories := make([]found, 0, len(hits))
+	out := make([]found, 0, len(hits))
 	for _, h := range hits {
-		memories = append(memories, found{Content: h.Content, Score: float64(int(h.Score*1000)) / 1000, Scope: h.Scope, Source: h.Source, Saved: h.CreatedAt.UTC().Format("2006-01-02T15:04:05Z")})
+		out = append(out, found{Content: h.Content, Score: float64(int(h.Score*1000)) / 1000, Scope: h.Scope, Source: h.Source, Saved: h.CreatedAt.UTC().Format("2006-01-02T15:04:05Z")})
 	}
-	out, _ := json.Marshal(map[string]any{"memories": memories})
-	return tool.Result{Output: out}, nil
+	return memories{out}, nil
 }
 
 // Ingest splits a document into parts of at most MaxChars bytes, at

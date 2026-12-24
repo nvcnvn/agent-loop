@@ -31,9 +31,6 @@ days, L a week or more.
 
 ### 1. Less to write and less to read
 
-- [ ] Typed tools (M, read). A tool needs hand-written JSON Schema and decodes its own JSON. Add
-  `tool.New(name, description, func(ctx, In) (Out, error))`, deriving both schemas from the types; keep
-  the raw form for MCP.
 - [ ] Hello world in 30 lines (S, read). The example needs a store, registry, orchestrator, session and
   workflow. Add one call that runs one agent on a prompt and yields its events as an `iter.Seq2`.
 - [ ] Durations as `"30s"` (S, read). Config, workflows and limits take nanoseconds
