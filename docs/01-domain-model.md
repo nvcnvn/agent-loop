@@ -1,45 +1,21 @@
-# Domain Model and State Machines
+# Domain Model
 
-This document turns `requirement.md` into a first implementation domain model. The recommended initial scope is multi-tenant capable data structures with a single-tenant deployment mode enabled by configuration. This avoids rewriting persistence later while keeping the first runtime simple.
+What the runtime stores and how each thing changes. Columns are in
+[02-postgres-schema.sql](02-postgres-schema.sql); what clients and tools can rely on is in
+[04-contracts.md](04-contracts.md).
 
-## Core Entity Map
+## Tenant and principal
 
-### Tenant and Principal
+A tenant is the isolation boundary for everything below. A principal is whoever acts: a person, a
+service, an agent or the runtime itself. Both are only IDs, which the authenticator gives with the
+principal's role in the tenant; there are no tables of them.
 
-`tenant` is the isolation boundary for sessions, tools, artifacts, memory, budgets, and audit records.
+## Session
 
-`principal` is an authenticated actor. It can represent a human user, service account, system worker, agent runtime, or external integration.
-
-Important fields:
-- `tenant_id`
-- `principal_id`
-- `principal_type`: `human`, `service`, `system`, `agent`, `external`
-- `display_name`
-- `auth_subject`
-- `status`
-
-### Session
-
-A `session` is a long-lived collaboration container. It owns ordered history, runs, artifacts, memory writes, and participants.
-
-Important fields:
-- `session_id`
-- `tenant_id`
-- `created_by`
-- `title`
-- `status`
-- `metadata`
-- `retention_policy`
-- `project`: an optional label sessions share, which project-scoped memory follows. It is not an
-  access boundary: anyone who may create a session can give it any project label, and so read and
-  write that project's memory through its agents and ingestion.
-
-Session state:
-
-```text
-active -> archived -> deleted
-active -> deleted
-```
+A session is a long-lived conversation. It owns its messages, runs, artifacts, participants and
+session memories. Its `project` is an optional label that sessions share and project-scoped memory
+follows. That is not an access boundary: anyone who may create a session can give it any project
+label, and so read and write that project's memory through its agents and ingestion.
 
 A session's participants each have a role in it: `owner` (also manages participants), `member`
 (posts messages, starts and steers runs, resolves approvals) or `viewer` (reads). Its creator is its
@@ -47,17 +23,12 @@ first owner. A principal's tenant role (`admin`, `operator`, `member`, `viewer`,
 key) decides whether participation matters: admins and operators act on every session of the
 tenant, members as their session role allows, viewers only read.
 
-Rules:
-- Only `active` sessions can accept human messages or start runs.
-- `archived` sessions are read-only but replayable.
-- Sessions are deleted by the deployment's retention policy, not by state: `retention.sessions`
-  deletes a session in which nothing happened for that long (no event, no memory saved to it) and
-  every run has ended or is paused, with its runs, tasks, events, messages, approvals, artifacts, participants
-  and session memories, and `retention.memories` deletes memories that old. Nothing is kept of
-  them, so their runs can no longer be replayed or audited. There is no per-session
-  `retention_policy` and no tombstone.
+Sessions are never closed. The deployment's retention policy deletes them: `retention.sessions`
+deletes a session in which nothing happened for that long (no event, no memory saved to it) and
+whose every run has ended or is paused, with everything in it, and `retention.memories` deletes
+memories that old. Nothing is kept of them, so their runs can no longer be replayed or audited.
 
-### Agent Definition
+## Agent
 
 An agent is a configured reasoning unit, not an execution instance: a `name`, `role`,
 `instructions`, `model` with its `provider` and `parameters`, the `tools` it may call, the
@@ -67,80 +38,37 @@ An agent is a configured reasoning unit, not an execution instance: a `name`, `r
 Agents come from the server's config file, shared by every tenant and changed only by a restart,
 or from a tenant: defined over the API by its admins, stored as JSON with a `version` that each
 change increments, and visible to that tenant's runs only. A tenant's agent cannot take a
-configured agent's name. Agents have no lifecycle status, model profile or per-agent policies.
+configured agent's name.
 
 Rules:
 - A run stores the definitions of the agents its workflow can reach when it starts, and resumes with
   them. Re-execution uses the current definitions.
 
-### Workflow Template
+## Workflow
 
-A `workflow_template` is a predefined graph or staged plan. Dynamic delegation can still happen inside the limits declared here.
+A workflow is a graph of stages (see [04-contracts.md](04-contracts.md) §3). Each stage names its
+agents and may declare its dependencies, a retry policy, a timeout, a hand-back to an earlier stage,
+a stop condition, an output schema and approval gates. An agent can delegate further at runtime
+within the limits of the run.
 
-Important fields:
-- `workflow_id`
-- `tenant_id`
-- `name`
-- `version`
-- `definition`
-- `input_schema`
-- `output_schema`
-- `status`
+A client sends the definition with the run or names a template of the server's config file. Templates
+have no version: a run stores the definition it started with.
 
-Workflow state:
+## Run
+
+A run is one execution of a workflow in a session, with its limits, its usage and who started it.
 
 ```text
-draft -> active -> deprecated -> disabled
-active -> deprecated
-```
-
-The definition is a graph of stages (see `docs/04-contracts.md` §3). Each stage names
-its agent steps and may declare its dependencies, a retry policy, a timeout, a hand-back to an
-earlier stage, a stop condition, an output schema and approval gates; the workflow declares an
-input schema. Agents declare their allowed tools and child agents.
-
-Today templates are named entries in the server's config file. They have no ID, version or status,
-and a run stores the definition it started with instead of a reference to it.
-
-### Run
-
-A `run` is one execution attempt inside a session. It may contain multiple tasks, sub-agent runs, model calls, tool calls, approval waits, and snapshots.
-
-Important fields:
-- `run_id`
-- `session_id`
-- `tenant_id`
-- `root_task_id`
-- `workflow_id`
-- `parent_run_id`
-- `started_by`
-- `status`
-- `limits`
-- `usage_totals`
-- `failure_reason`
-- `started_at`, `ended_at`
-
-Run state:
-
-```text
-queued -> running -> succeeded
-queued -> canceled
-running -> awaiting_approval -> running   # also waiting for an answer to an agent's question (ask_human);
-                                          # approved, rejected or expired; a refused tool call goes back
-                                          # to the agent, a refused stage gate then fails the run
-running -> paused -> queued   # a detected loop or a spent budget paused it; resumed by a human
-running -> canceling -> canceled
-running -> failed
-running -> timed_out
-running -> succeeded
-queued | running | awaiting_approval -> running   # resumed after an interruption
-paused -> canceled
-failed | timed_out -> queued   # resumed
-failed -> superseded    # new run attempt replaces it
+queued -> running
+running -> succeeded | failed | timed_out
+running -> awaiting_approval -> running    # everything it does waits for people
+running -> paused -> queued                # a loop or a spent budget; a person resumes it
+queued | running | awaiting_approval | paused -> canceled
+failed | timed_out -> queued               # a person resumes it
+queued | running | awaiting_approval -> running   # another process goes on with it
 ```
 
 Rules:
-- `run.status` is a projection of the event stream, not the source of truth.
 - A run is resumable when no process holds its lease and it is unfinished, paused, failed or timed
   out. Every process claims the unfinished runs that nobody holds, but leaves paused ones to a human.
   A run that only waits for people is held by nobody.
@@ -149,199 +77,74 @@ Rules:
   Succeeded and canceled runs are final.
 - Each claim of a run has a token higher than the one before, and only the holder of the last one can
   write to the run.
-- Sub-agent execution should be represented as child tasks and optionally child runs when independent replay boundaries are needed.
 
-### Task
+## Task
 
-A `task` is a delegated work item assigned to an agent definition or runtime agent instance.
+A task is one agent working on one prompt. It is `running` from its start and ends `completed` or
+`failed`; a canceled run fails its open tasks.
 
-Important fields:
-- `task_id`
-- `run_id`
-- `parent_task_id`
-- `agent_id`
-- `input`
-- `output`
-- `status`
-- `depth`
-- `attempt`
-- `deadline_at`
-
-Task state:
-
-```text
-pending -> ready -> running -> completed
-pending -> canceled
-ready -> running
-running -> blocked -> running
-running -> failed -> retry_scheduled -> ready
-running -> canceled
-running -> skipped
-blocked -> canceled
-```
-
-Rules:
-- A workflow stage's agent steps are tasks at depth 0. A task an agent creates with the `delegate`
-  tool has the calling task as its parent and one more level of depth; the run's `max_depth` caps it.
-- Parent tasks cannot complete until required child tasks reach a terminal state.
+- A stage's agents are tasks at depth 0. A task an agent delegates has the calling task as its parent
+  and one more level of depth, capped by the run's `max_depth`.
+- A task ends after the tasks its agent delegated.
 - A retry of a failed task is a new task with the next `attempt` number.
-- Concurrent child tasks are linked by a `task_group`.
 
-### Task Group
+A step is one model call, tool call or approval within a task. It is only a `step_id` that its
+events share, and the idempotency key of a tool call.
 
-A `task_group` models fan-out/fan-in across sub-agents or workflow branches.
+## Event and message
 
-Important fields:
-- `task_group_id`
-- `run_id`
-- `parent_task_id`
-- `mode`: `sequential`, `parallel`, `race`, `quorum`, `best_effort`
-- `failure_policy`: `fail_fast`, `wait_all`, `quorum`, `best_effort`
-- `quorum_count`
-- `status`
+The events are the history of a run, append-only and the source of truth: runs, tasks and approvals
+are projections of them, stored in the same transaction. A message is what a person or an agent
+said, as later runs of the session see it.
 
-Task group state:
-
-```text
-pending -> running -> completed
-running -> failed
-running -> canceled
-running -> partially_completed
-```
-
-Rules:
-- Parallel groups require policy approval before scheduling.
-- Fan-in produces a deterministic aggregate event even when children finish out of order.
-
-### Step
-
-A `step` is one atomic action within a run: model request, model response, tool call, approval wait, sub-agent spawn, snapshot, or system transition.
-
-Important fields:
-- `step_id`
-- `run_id`
-- `task_id`
-- `parent_step_id`
-- `step_type`
-- `status`
-- `input`
-- `output`
-- `error`
-- `idempotency_key`
-- `started_at`, `ended_at`
-
-Step state:
-
-```text
-pending -> running -> succeeded
-pending -> canceled
-running -> waiting -> running
-running -> failed -> retry_scheduled -> pending
-running -> timed_out
-running -> canceled
-```
-
-Rules:
-- Retriable steps need an idempotency key.
-- Mutating tools require explicit retry policy.
-- Step records are projections; event records remain canonical.
-
-### Message and Event
-
-`event` is the canonical ordered history. `message` is a user-facing or agent-facing projection for chat-like access.
-
-Event categories:
-- `human_message_created`
-- `agent_message_created`
-- `agent_trace_recorded`
-- `system_event_recorded`
-- `model_call_started`
-- `model_call_completed`
-- `tool_call_scheduled`
-- `tool_call_started`
-- `tool_call_completed`
-- `approval_requested`
-- `approval_resolved`
-- `snapshot_created`
-- `artifact_created`
-- `task_spawned`
-- `task_completed`
-- `task_message_created`, from one agent of a run to another
+Event types:
+- `human_message_created`, `agent_message_created`
+- `task_message_created`: from one agent of a run to another
+- `model_call_started`, `model_call_completed`
+- `tool_call_scheduled`, `tool_call_started`, `tool_call_completed`
+- `approval_requested`, `approval_resolved`
+- `task_spawned`, `task_completed`
 - `run_state_changed`
+- `snapshot_created`, `artifact_created`
+- `system_event_recorded`: a decision of the runtime, such as a hand-back, named by its `event`
 - `error_recorded`
 
-Visibility classes:
-- `public`: visible to API consumers and SSE public stream
-- `participant`: visible to session participants
-- `internal`: visible to operators and replay tools
-- `hidden_reasoning`: stored separately and never mixed into public messages
-- `audit`: immutable operational record
-
-Which roles read which visibility is the deployment's `visibility` setting (see
-`docs/04-contracts.md` §1).
+Visibility classes, which the deployment's `visibility` setting gives to roles:
+- `public`: what agents answered, and how the run goes
+- `participant`: what people said, approvals, artifacts and why a run failed
+- `internal`: the steps in between
+- `audit`: who canceled a run, and detected loops
+- `hidden_reasoning`: a role that reads it also gets the hidden payloads, which hold model requests,
+  replies and tool output
 
 Rules:
-- Events are append-only.
 - Events of a run share the run ID as correlation ID; an agent task's events name its `task_spawned`
   event as parent, and a step's events name the step's previous event as cause.
-- Every event names its actor: the human or service principal behind a request, the agent whose
-  task caused it, or the system principal for the runtime's own actions.
-- Event order is `(run_id, sequence)` for run-local ordering and `(session_id, sequence)` for session-local ordering.
-- Concurrent execution may finish out of order, but persisted event sequence is deterministic.
+- Every event names its actor: the principal behind a request, the agent whose task caused it, or
+  the system principal for the runtime's own actions.
+- Events are ordered by `sequence` within a run and by `session_sequence` within a session.
 
-### Tool Definition and Tool Invocation
+## Tool
 
-A `tool_definition` describes a native Go tool or MCP tool. A `tool_invocation` is one scheduled execution.
+A tool is a Go function or a tool of an MCP server. Its definition says how it may be used:
+- `side_effect`: `none`, `read_external`, `write_internal`, `write_external` or `dangerous`, which
+  tool policies decide by
+- `idempotency`: `idempotent` and `conditionally_idempotent` calls may be repeated, after a transient
+  failure or when their process stopped, with the same idempotency key
+- `concurrency`: `parallel_read` and `parallel_isolated_write` calls of one model reply run side by
+  side; `serial` and `external_side_effect` ones one after the other; `exclusive` ones one at a time
+  across all runs of the process
 
-Important tool definition fields:
-- `tool_id`
-- `name`
-- `version`
-- `source`: `native`, `mcp`
-- `input_schema`
-- `output_schema`
-- `idempotency_hint`
-- `side_effect_level`
-- `concurrency_class`
-- `status`
+A call is refused before it starts when the tool is not available to the agent, policy or budget
+forbids it, or its input does not match the schema; the model is told why.
 
-Tool invocation state:
+## Approval
 
-```text
-scheduled -> running -> succeeded
-scheduled -> canceled
-scheduled -> failed     # refused: tool not available to the agent or not registered
-running -> failed
-running -> timed_out
-running -> canceled
-failed -> retry_scheduled -> scheduled
-```
+An approval is a question to a person: may a tool call, a stage or an expensive run go on, or what
+an agent asked with `ask_human`. It is `requested` until it is `approved`, `rejected`, `expired` or
+`canceled`, once. The run waits without taking a process, and its running time stands still.
 
-Concurrency classes:
-- `serial`: default, scheduler runs exclusively per tool policy scope
-- `parallel_read`: safe for concurrent read-only calls
-- `parallel_isolated_write`: safe when idempotency and target isolation are proven
-- `exclusive`: runs one call at a time across all runs in the process
-- `external_side_effect`: approval and idempotency policy required
-
-### Approval
-
-An `approval_request` blocks or gates execution.
-
-Approval state:
-
-```text
-requested -> approved
-requested -> rejected
-requested -> expired
-requested -> canceled
-```
-
-Rules:
-- Approval decisions are audit events.
-- Approvals should support both synchronous blocking and asynchronous callback resolution.
-
-### Snapshot
+## Snapshot
 
 A `snapshot` summarizes a session's earlier messages so agents see the summary plus the recent
 messages instead of the whole history. It is a session message with role `snapshot` and `internal`
@@ -373,7 +176,7 @@ Rules:
   the summary in its hidden payload. Re-executing the run replays it.
 - Clients never see snapshot messages; agents see the latest one.
 
-### Artifact
+## Artifact
 
 An `artifact` is a durable output beyond messages.
 
@@ -389,7 +192,7 @@ Rules:
 - Saving a name again in the same session makes its next version: each artifact has a `version`,
   one more than the latest one of its name in the session, and every version stays readable.
 
-### Memory
+## Memory
 
 A `memory` is long-term retrievable state, separate from session messages: a statement an agent
 saved or a part of an ingested document, its embedding and the embedding model, and where it came
@@ -411,35 +214,8 @@ Rules:
   nearest first by cosine similarity among those made with the same embedding model, each with its
   scope, source and time.
 
-### Budget and Limit Ledger
+## Budget
 
-Budget enforcement should be modeled as a ledger, not only counters on a run.
-
-Tracked dimensions:
-- prompt tokens
-- completion tokens
-- cached tokens
-- total tokens
-- estimated cost
-- runtime duration
-- model calls
-- tool calls
-- sub-agent count
-- concurrency slots
-
-Rules:
-- Reservation happens before execution.
-- Consumption is committed after execution.
-- Cancellation releases unused reservations.
-
-## Recommended Aggregates
-
-Use these as Go aggregate boundaries:
-- `SessionAggregate`: session metadata, participants, current message projection.
-- `RunAggregate`: run state, limits, task graph, ordered events.
-- `TaskAggregate`: task lifecycle, child task groups, current step.
-- `ToolAggregate`: tool definition, policy, invocation lifecycle.
-- `WorkflowAggregate`: template definition and versioned validation.
-- `MemoryAggregate`: memory write/retrieval policies and provenance.
-
-The event stream is the audit source of truth. Relational tables for runs, tasks, steps, and tool invocations are query projections optimized for APIs and operations.
+A run's usage counts tokens, cost, model calls, tool calls, sub-agents and running time against its
+limits. Calls are reserved before they start, so parallel ones cannot overspend together, and
+tokens and cost are counted when a call returns. A spent budget pauses the run.

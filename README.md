@@ -1,9 +1,7 @@
 # agent-loop
 
-A Go-native runtime for long-running, tool-using, multi-agent workflows.
-This repo contains both the design (under [docs/](docs/)) and a working
-first-slice implementation that runs on `go test ./...` with no external
-services.
+A Go runtime for long-running, tool-using, multi-agent workflows, with every step stored in
+PostgreSQL, or in memory to try it out.
 
 ## Hello, agent
 
@@ -35,12 +33,12 @@ func main() {
 PostgreSQL with `pg.New` and `Migrate`. The run goes on when its reader leaves, and a workflow of several agents
 is started the same way.
 
-## Design docs
+## Docs
 
 - [Requirements](requirement.md)
 - [Domain model and state machines](docs/01-domain-model.md)
-- [PostgreSQL schema sketch](docs/02-postgres-schema.sql)
-- [Go interface contracts](docs/03-go-interfaces.md)
+- [PostgreSQL schema](docs/02-postgres-schema.sql)
+- [Go packages and ports](docs/03-go-interfaces.md)
 - [Contracts](docs/04-contracts.md)
 - [Acceptance scenarios](docs/05-acceptance-scenarios.md)
 - [Improvement checklist](docs/checklist.md)
@@ -284,34 +282,3 @@ go test -tags=rest -count=1 ./api
 before a commit. It covers formatting, vet, staticcheck, which package may import
 which, file sizes, known vulnerabilities, the race-enabled tests, the example
 workflow and the Postgres tests.
-
-## Gaps closed vs the original docs
-
-While implementing, the following gaps in `requirement.md` and `docs/`
-were resolved in code:
-
-1. **Concrete REST contract** — [api/openapi.json](api/openapi.json) is the REST contract
-   ([docs/04](docs/04-contracts.md) §1).
-2. **CI-friendly persistence** — an in-memory `EventStore` /
-   `RunStore` / `TaskStore` / `ApprovalStore` / `ArtifactStore` that
-   satisfies the same interfaces a Postgres driver would. Tests run
-   without external services.
-3. **Per-run sequence allocator** — sequence numbers are assigned
-   atomically inside `Append`, so concurrent goroutines produce a
-   strict total order. Verified by `TestEventSequenceIsMonotonicUnderConcurrency`.
-4. **Loop / stall detector algorithm** — a counter on
-   `(tool, hash(input))` per run; word-set similarity between the rejected
-   answers of one agent task, the drafts a hand-back returns, and the tasks one
-   agent delegates; and task and tool-call retries within a sliding window. Verified by
-   `TestLoopDetectorTripsOnRepeats`, `TestNearIdenticalRepliesFailTheRun`,
-   `TestNearIdenticalHandBackDraftsFailTheRun`, `TestRepeatedDelegationFailsTheRun`
-   and `TestRetryStormFailsTheRun`.
-5. **Replay scope** — strict replay rebuilds the terminal state from
-   events; re-execution runs the run again on its recorded model and
-   tool outputs and fails on the first request that was never recorded.
-6. **Concurrent tool group ordering** — parallel-safe tool calls are
-   dispatched concurrently but ordered by ordinal before reply messages
-   are appended, so persisted history is deterministic.
-7. **Single-tenant ergonomics** — `core.DefaultTenant` and
-   `core.DefaultPrincipal` let single-tenant deployments ignore tenant
-   headers; the data model still carries tenant IDs everywhere.

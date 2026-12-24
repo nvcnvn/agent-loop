@@ -693,7 +693,7 @@
           "retryable": {"type": "boolean", "description": "True on 503, where the request may be sent again after `Retry-After`."}
         }
       },
-      "RunStatus": {"enum": ["queued", "running", "awaiting_approval", "paused", "canceling", "canceled", "succeeded", "failed", "timed_out"]},
+      "RunStatus": {"enum": ["queued", "running", "awaiting_approval", "paused", "canceled", "succeeded", "failed", "timed_out"]},
       "Visibility": {"enum": ["public", "participant", "internal", "hidden_reasoning", "audit"]},
       "SessionRole": {"enum": ["owner", "member", "viewer"]},
       "MemoryScope": {"enum": ["session", "project", "tenant"], "default": "session", "description": "`project` needs a session with a project; `tenant` needs an admin or operator."},

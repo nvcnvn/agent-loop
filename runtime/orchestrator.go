@@ -41,9 +41,8 @@ type StartRunInput struct {
 	Template string
 	Input    map[string]string // available as {{input.<key>}} in templates
 	// Images are named input images that agent steps show the model.
-	Images   map[string]model.Image
-	Limits   core.Limits
-	Metadata map[string]any
+	Images map[string]model.Image
+	Limits core.Limits
 	// OnActive is what the start does when a run of the session is going already; zero means OnActiveParallel.
 	OnActive OnActive
 

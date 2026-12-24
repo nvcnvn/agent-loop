@@ -56,7 +56,6 @@ const els = {
 const eventTypes = [
   "human_message_created",
   "agent_message_created",
-  "agent_trace_recorded",
   "system_event_recorded",
   "model_call_started",
   "model_call_completed",
@@ -439,7 +438,7 @@ async function cancelRun() {
 
 function setStreamStatus(value) {
   els.streamStatus.textContent = value;
-  const active = ["live", "queued", "running", "awaiting_approval", "reconnecting", "canceling"].includes(value);
+  const active = ["live", "queued", "running", "awaiting_approval", "reconnecting"].includes(value);
   els.streamStatus.classList.toggle("live", active);
   if (active) {
     setAgentStatus(statusLabel(value), state.activeRunID ? state.activeRunID.slice(0, 8) : "Waiting for run events");
@@ -459,8 +458,6 @@ function statusLabel(value) {
       return "Agent is waiting for approval";
     case "reconnecting":
       return "Reconnecting to agent stream";
-    case "canceling":
-      return "Canceling agent run";
     default:
       return "Agent is working";
   }

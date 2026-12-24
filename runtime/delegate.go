@@ -239,7 +239,7 @@ func (d *delegator) run(ctx context.Context, t *backgroundTask, clock *clock) {
 	case endsRunOfTask(err):
 		d.stop(err)
 	case ctx.Err() != nil:
-		_ = d.o.emit(ctx, backgroundNews(d.at.at(t.step), spec, core.TaskCanceled, " was canceled."))
+		_ = d.o.emit(ctx, backgroundNews(d.at.at(t.step), spec, "canceled", " was canceled."))
 	default:
 		_ = d.o.emit(ctx, backgroundNews(d.at.at(t.step), spec, core.TaskFailed, " failed: "+err.Error()))
 	}

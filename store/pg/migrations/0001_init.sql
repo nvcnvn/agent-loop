@@ -1,6 +1,3 @@
--- Tables the current runtime writes to: the subset of docs/02-postgres-schema.sql
--- that is implemented so far.
-
 CREATE EXTENSION IF NOT EXISTS pgcrypto;
 
 CREATE TABLE IF NOT EXISTS sessions (

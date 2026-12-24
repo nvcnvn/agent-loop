@@ -27,7 +27,6 @@ type Call struct {
 	Tool           core.ToolDefinition
 	Input          json.RawMessage
 	IdempotencyKey string
-	Metadata       map[string]any
 	// Secrets gives the call the credentials it needs; values it returns are redacted from logs and traces.
 	Secrets Secrets
 }
@@ -35,7 +34,6 @@ type Call struct {
 // Result is the structured output of a tool invocation and the artifacts it produced.
 type Result struct {
 	Output    json.RawMessage
-	Metadata  map[string]any
 	Artifacts []Artifact
 	CostUnits int64 // what the call cost, counted toward the run's and the tool's cost budgets
 }

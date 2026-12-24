@@ -21,7 +21,6 @@ type (
 	TaskID      string
 	StepID      string
 	EventID     string
-	AgentID     string
 	ToolID      string
 	ApprovalID  string
 )
@@ -59,7 +58,6 @@ const (
 	RunRunning          RunStatus = "running"
 	RunAwaitingApproval RunStatus = "awaiting_approval"
 	RunPaused           RunStatus = "paused"
-	RunCanceling        RunStatus = "canceling"
 	RunCanceled         RunStatus = "canceled"
 	RunSucceeded        RunStatus = "succeeded"
 	RunFailed           RunStatus = "failed"
@@ -81,7 +79,6 @@ const (
 	TaskRunning   TaskStatus = "running"
 	TaskCompleted TaskStatus = "completed"
 	TaskFailed    TaskStatus = "failed"
-	TaskCanceled  TaskStatus = "canceled"
 )
 
 type Visibility string
@@ -99,7 +96,6 @@ const (
 const (
 	EvHumanMessage    = "human_message_created"
 	EvAgentMessage    = "agent_message_created"
-	EvAgentTrace      = "agent_trace_recorded"
 	EvSystem          = "system_event_recorded"
 	EvModelStarted    = "model_call_started"
 	EvModelCompleted  = "model_call_completed"

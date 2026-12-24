@@ -535,18 +535,16 @@ Two kinds of replay use them:
   through the current runtime, once it has ended or paused, as a child run (`parent_run_id`) in a
   new session that holds the history the original saw. Each task follows the task of the original
   that did the same work (its `place` in `task_spawned` tells equal tasks of a stage or a reply
-  apart): its agent hears what people wrote before the same turn, every model call is answered with
-  the response recorded for an identical request of that task, and every tool call with the result
-  recorded for the same tool and input of that task, in recorded order, with its recorded cost.
-  Approvals are not asked again, since their outcome is in the recorded result, and a call whose
-  error failed its task (`fatal`) fails the copy's alike. The copy ends like the original unless the
-  runtime now builds different requests or treats the same responses differently; a request that was
-  never recorded fails the copy with `model.ErrNoFixture`, naming the request. So does usually the
-  copy of a run that paused while other agents worked: it does not stop at the same moment, and asks
-  what was never answered. A run recorded before requests were stored answers 422
-  (`runtime.ErrNotRecorded`); one that has not finished answers 409.
-
-Not yet stored: agent definition versions, budget reservations, and random seeds.
+  apart): its agent hears what people wrote before the same turn, every model call is answered
+  with the response recorded for an identical request of that task, and every tool call with the
+  result recorded for the same tool and input of that task, in recorded order, with its recorded
+  cost. Approvals are not asked again, since their outcome is in the recorded result, and a call
+  whose error failed its task (`fatal`) fails the copy's alike. The copy ends like the original
+  unless the runtime now builds different requests or treats the same responses differently; a
+  request that was never recorded fails the copy with `model.ErrNoFixture`, naming the request. So
+  does usually the copy of a run that paused while other agents worked: it does not stop at the
+  same moment, and asks what was never answered. A run whose events lack a request or a response
+  answers 422 (`runtime.ErrNotRecorded`); one that has not finished answers 409.
 
 ## 8. Policy and Budget Contract
 
@@ -629,9 +627,7 @@ threshold; concurrent tasks wait for the same answer. Without approval the model
 
 ## 9. Security and Tenancy Contract
 
-Decide v1 deployment mode explicitly:
-- data model: multi-tenant capable
-- initial deployment: single tenant by default
+- tenants: every record carries its tenant; a deployment with one uses `core.DefaultTenant`
 - auth: `api.Server.Auth` resolves every request outside the public routes (`/healthz`, `/readyz`,
   `/metrics`, the debug console's static files) to a tenant and principal, or answers 401.
   `api.APIKeys` maps a bearer key to one identity and ignores identity headers;

@@ -9,8 +9,7 @@ concurrency**, **PostgreSQL for everything it can do**.
 
 The shape is right. Agents called as tools (`delegate`), a small stage graph stored as data, an
 append-only event log and leases in Postgres are where other projects arrived after trying more
-complicated designs. The gaps are in how much someone must write to use it, and in how they know it
-works.
+complicated designs. The gap is in how someone knows that it works.
 
 | Project | What it teaches |
 | --- | --- |
@@ -25,18 +24,10 @@ works.
 
 ## Checklist
 
-Do the groups in order; each relies on the ones before it. *Tested* means a throwaway test showed
-the behaviour; *read* means it was found in the code. Sizes: S under a day of a person's work, M a few
-days, L a week or more.
+*Tested* means a throwaway test showed the behaviour; *read* means it was found in the code. Sizes:
+S under a day of a person's work, M a few days, L a week or more.
 
-### 1. Less to write and less to read
-
-- [ ] Make the design docs match the code (M, read). 15 of the 26 tables in `02-postgres-schema.sql` are
-  in no migration, `01-domain-model.md` describes entities that do not exist, `03-go-interfaces.md`
-  lists interfaces such as `Scheduler`, and the README and `04` still tell the project's history.
-  Describe only what exists.
-
-### 2. Know that it works
+### Know that it works
 
 - [ ] A small `eval` command (M). Run recorded cases several times against a live model, check the end
   state in code, and report success, tokens, cost and time for two configurations side by side, one of

@@ -57,7 +57,7 @@ The framework should define a clear execution model:
 - `run`: one execution attempt inside a session.
 - `agent`: a configured reasoning unit with model, tools, and policy.
 - `task`: a unit of delegated work assigned to an agent.
-- `step`: one atomic action within a run, such as model response, tool call, approval wait, or sub-agent spawn. Today a step is only a `step_id` on events; it has no stored record of its own.
+- `step`: one atomic action within a run, such as model response, tool call, approval wait, or sub-agent spawn. A step is a `step_id` on events; it has no stored record of its own.
 
 ### 4.2 Workflow Definition
 
