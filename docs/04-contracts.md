@@ -62,8 +62,8 @@ Messages: `POST /v1/sessions/{sid}/messages` with `{"role", "content"}` stores a
 the caller (`human_message_created`) and answers 201 `{"event"}`. If a run of the session is waiting
 on an agent's question (`ask_human`, §4), the oldest such question (by creation time) takes the
 message as its answer, and the response adds `answered_run_id` and `answered_approval_id`.
-Otherwise the message goes to the session's unfinished run, the one started last, and the response
-adds `told_run_id`. Every agent of that run, sub-agents and those of later stages included, reads
+Otherwise the message goes to the session's unfinished run, and the response adds `told_run_id`. Of
+several it is the one started last, and one that is still queued only if no other is going. Every agent of that run, sub-agents and those of later stages included, reads
 it before its next model call, or, if it is about to finish, instead of finishing, and then has all
 its `max_tool_loops` again. A message never decides an approval: a run that waits for one reads the
 message once somebody decided. With no run going, or when none of its agents works anymore, the
@@ -78,6 +78,13 @@ is checked first: one that is invalid, or whose input already has `message`, ans
 "replayed": true}` and posts nothing again. Otherwise the response adds `run_id`; if the run could
 still not start once the message was stored (the queue is full), it answers 201 with `run_error`
 in the error shape (`code`, `message`, `retryable`).
+
+A session that is busy: `on_active` of a run to start says what happens when another run of the
+session is unfinished and not paused. `parallel` (default) runs both at once, and neither sees what
+the other does. `enqueue` begins the new one when the others have ended, so that it sees their
+answers. `reject` answers 409, stores no message, and lets one of several starts at once through.
+`interrupt` cancels the others and then begins; the new run is queued before they are canceled, so a
+start that is refused stops nothing.
 
 Sessions: `POST /v1/sessions` takes `{"title", "project"}`; `project` is an optional label of at most
 200 bytes, trimmed, that sessions share to share project memory, and `GET /v1/sessions?project=`

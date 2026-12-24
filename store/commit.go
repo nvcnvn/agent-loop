@@ -73,7 +73,10 @@ type Change struct {
 
 	// Create is a new run, whose ID must be RunID.
 	Create *Run
-	Run    RunUpdate
+	// WhenIdle makes the change fail with core.ErrConflict while another run of
+	// the created run's session is unfinished and not paused.
+	WhenIdle bool
+	Run      RunUpdate
 	// Tasks are created or, when they exist, get this status, output and error.
 	Tasks     []Task
 	Messages  []MessageProjection

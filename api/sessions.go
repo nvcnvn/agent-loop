@@ -40,6 +40,7 @@ type postMessageReq struct {
 		Template       string            `json:"template,omitempty"`
 		Input          map[string]string `json:"input,omitempty"`
 		Limits         core.Limits       `json:"limits,omitempty"`
+		OnActive       runtime.OnActive  `json:"on_active,omitempty"`
 	} `json:"run,omitempty"`
 }
 
@@ -137,7 +138,7 @@ func (s *Server) postMessage(w http.ResponseWriter, r *http.Request) {
 		}
 		run = &runtime.StartRunInput{
 			IdempotencyKey: cmp.Or(req.Run.IdempotencyKey, r.Header.Get("Idempotency-Key")),
-			Workflow:       req.Run.Workflow, Template: req.Run.Template, Input: req.Run.Input, Limits: req.Run.Limits,
+			Workflow:       req.Run.Workflow, Template: req.Run.Template, Input: req.Run.Input, Limits: req.Run.Limits, OnActive: req.Run.OnActive,
 		}
 	}
 	posted, err := s.Orch.PostMessage(r.Context(), runtime.HumanMessage{

@@ -56,6 +56,11 @@ func (m *MemStore) checkChange(c Change) error {
 		if _, taken := m.runByIdem[idemKey(*r)]; r.IdempotencyKey != "" && taken {
 			return fmt.Errorf("idempotency key %q: %w", r.IdempotencyKey, core.ErrConflict)
 		}
+		for _, other := range m.runs {
+			if c.WhenIdle && other.SessionID == r.SessionID && other.Active() {
+				return fmt.Errorf("run %s of the session is %s: %w", other.ID, other.Status, core.ErrConflict)
+			}
+		}
 	} else if c.RunID != "" {
 		if r, ok := m.runs[c.RunID]; !ok || r.TenantID != c.TenantID {
 			return core.ErrNotFound

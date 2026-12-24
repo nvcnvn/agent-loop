@@ -20,6 +20,7 @@ type startRunReq struct {
 	Input          map[string]string      `json:"input,omitempty"`
 	Images         map[string]model.Image `json:"images,omitempty"`
 	Limits         core.Limits            `json:"limits,omitempty"`
+	OnActive       runtime.OnActive       `json:"on_active,omitempty"`
 }
 type startRunResp struct {
 	RunID core.RunID `json:"run_id"`
@@ -88,6 +89,7 @@ func (s *Server) startRun(w http.ResponseWriter, r *http.Request) {
 		Input:          req.Input,
 		Images:         req.Images,
 		Limits:         req.Limits,
+		OnActive:       req.OnActive,
 	})
 	if err != nil {
 		writeRunErr(w, err)

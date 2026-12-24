@@ -61,11 +61,18 @@ func (s *Store) RenewClaim(ctx context.Context, id core.RunID, token int64, leas
 	return cancel, mapErr(err)
 }
 
+// waitsForTurn matches a run r that is in turn while another of its session is going or came before it.
+const waitsForTurn = `(r.in_turn AND r.status = 'queued' AND EXISTS (
+	SELECT 1 FROM runs e
+	WHERE e.session_id = r.session_id AND e.run_id <> r.run_id AND e.` + unfinished + `
+	  AND (e.status <> 'queued' OR e.lease_until >= now() OR (e.queued_at, e.run_id) < (r.queued_at, r.run_id))))`
+
 // claimable matches the runs r that the process $1 may claim, if no cap forbids it, while it executes $2.
 const claimable = `r.` + unfinished + `
 	AND (r.owner IS NULL OR r.owner = $1 OR r.lease_until < now())
 	AND (r.wake_at IS NULL OR r.wake_at <= now())
-	AND r.run_id <> ALL($2::uuid[])`
+	AND r.run_id <> ALL($2::uuid[])
+	AND NOT ` + waitsForTurn
 
 // chooseRun claims a run within the caps $4 per tenant and $5 per workflow.
 const chooseRun = `
@@ -120,7 +127,7 @@ func (s *Store) NextRun(ctx context.Context, w store.Worker) (store.Claim, error
 
 func (s *Store) WaitingRuns(ctx context.Context) (int, error) {
 	var n int
-	err := s.pool.QueryRow(ctx, `SELECT count(*) FROM runs WHERE `+unfinished+` AND status = 'queued' AND owner IS NULL`).Scan(&n)
+	err := s.pool.QueryRow(ctx, `SELECT count(*) FROM runs r WHERE r.`+unfinished+` AND r.status = 'queued' AND r.owner IS NULL AND NOT `+waitsForTurn).Scan(&n)
 	return n, mapErr(err)
 }
 

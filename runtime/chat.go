@@ -70,7 +70,8 @@ type HumanMessage struct {
 	Role    string
 	Content string
 	// To is the run of the session it is meant for. When empty, that is the
-	// run whose question is open longest, or else the unfinished run started last.
+	// run whose question is open longest, or else the unfinished run started last,
+	// and one that is still queued only if no other is going.
 	To core.RunID
 	// Run, when set, starts a run with the message as input "message" instead.
 	Run *StartRunInput
@@ -190,7 +191,7 @@ func (o *Orchestrator) storeMessage(ctx context.Context, m HumanMessage, message
 	return out[0], nil
 }
 
-// listeners returns the unfinished runs the message may be for, latest first.
+// listeners returns the unfinished runs the message may be for: those that began before those still queued, and the latest first.
 func (o *Orchestrator) listeners(ctx context.Context, m HumanMessage) ([]store.Run, error) {
 	if m.To != "" {
 		run, err := o.Store.GetRun(ctx, m.Tenant, m.To)
@@ -210,7 +211,15 @@ func (o *Orchestrator) listeners(ctx context.Context, m HumanMessage) ([]store.R
 		return nil, err
 	}
 	runs = slices.DeleteFunc(runs, func(r store.Run) bool { return r.Status.Terminal() })
-	slices.SortFunc(runs, func(a, b store.Run) int { return cmp.Or(b.QueuedAt.Compare(a.QueuedAt), cmp.Compare(b.ID, a.ID)) })
+	queued := func(r store.Run) int {
+		if r.Status == core.RunQueued {
+			return 1
+		}
+		return 0
+	}
+	slices.SortFunc(runs, func(a, b store.Run) int {
+		return cmp.Or(queued(a)-queued(b), b.QueuedAt.Compare(a.QueuedAt), cmp.Compare(b.ID, a.ID))
+	})
 	return runs, nil
 }
 

@@ -166,6 +166,7 @@ CREATE TABLE runs (
     lease_token bigint NOT NULL DEFAULT 0,  -- raised by each claim and release; a write of the run names it
     stalls integer NOT NULL DEFAULT 0,      -- how often it began running since it last got anywhere
     wake_at timestamptz,            -- no process claims a run nobody holds before then
+    in_turn boolean NOT NULL DEFAULT false, -- it begins when no other run of its session is going or came before it
     workflow json,
     workflow_name text NOT NULL DEFAULT '', -- its name, without NUL characters
     agents json,                    -- the definitions the run started with
@@ -178,6 +179,7 @@ CREATE TABLE runs (
 
 CREATE INDEX runs_session_created_idx ON runs (session_id, queued_at DESC);
 CREATE INDEX runs_unfinished_idx ON runs (queued_at) WHERE status IN ('queued', 'running', 'awaiting_approval');
+CREATE INDEX runs_session_unfinished_idx ON runs (session_id, queued_at) WHERE status IN ('queued', 'running', 'awaiting_approval');
 CREATE INDEX runs_tenant_status_idx ON runs (tenant_id, status, queued_at DESC);
 
 CREATE TABLE tasks (

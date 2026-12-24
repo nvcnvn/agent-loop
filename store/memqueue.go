@@ -1,6 +1,7 @@
 package store
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"slices"
@@ -72,7 +73,7 @@ func (m *MemStore) NextRun(_ context.Context, w Worker) (Claim, error) {
 	}
 	free = slices.DeleteFunc(free, func(r Run) bool {
 		wf := of(r)
-		return w.PerTenant > 0 && tenants[r.TenantID] >= w.PerTenant || w.PerWorkflow > 0 && wf.name != "" && workflows[wf] >= w.PerWorkflow
+		return m.waitsForTurn(r) || w.PerTenant > 0 && tenants[r.TenantID] >= w.PerTenant || w.PerWorkflow > 0 && wf.name != "" && workflows[wf] >= w.PerWorkflow
 	})
 	if len(free) == 0 {
 		return Claim{}, core.ErrNotFound
@@ -85,12 +86,26 @@ func (m *MemStore) NextRun(_ context.Context, w Worker) (Claim, error) {
 	}), w.Owner, w.Lease), nil
 }
 
+// waitsForTurn reports whether r is InTurn and another run of its session comes first.
+func (m *MemStore) waitsForTurn(r Run) bool {
+	if !r.InTurn || r.Status != core.RunQueued {
+		return false
+	}
+	for _, other := range m.runs {
+		earlier := cmp.Or(other.QueuedAt.Compare(r.QueuedAt), cmp.Compare(other.ID, r.ID)) < 0
+		if other.SessionID == r.SessionID && other.ID != r.ID && other.Active() && (earlier || other.Status != core.RunQueued || other.Owner != "" && time.Now().Before(other.LeaseUntil)) {
+			return true
+		}
+	}
+	return false
+}
+
 func (m *MemStore) WaitingRuns(context.Context) (int, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
 	n := 0
 	for _, r := range m.runs {
-		if r.Status == core.RunQueued && r.Owner == "" {
+		if r.Status == core.RunQueued && r.Owner == "" && !m.waitsForTurn(r) {
 			n++
 		}
 	}

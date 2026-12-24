@@ -55,3 +55,30 @@ func TestResumeWithHigherLimits(t *testing.T) {
 		}
 	}
 }
+
+func TestStartIsRefusedInABusySession(t *testing.T) {
+	srv, _, s := newTestServer(t)
+	defer srv.Close()
+	ctx := context.Background()
+	sid, _ := s.CreateSession(ctx, store.Session{TenantID: core.DefaultTenant, CreatedBy: core.DefaultPrincipal})
+	if _, err := s.CreateRun(ctx, store.Run{TenantID: core.DefaultTenant, SessionID: sid, Owner: "another process", LeaseUntil: time.Now().Add(time.Hour), Status: core.RunRunning}); err != nil {
+		t.Fatal(err)
+	}
+	const run = `"on_active":"reject","workflow":{"stages":[{"name":"s","agents":[{"name":"echo","prompt":"x"}]}]}`
+	for path, body := range map[string]string{
+		"/v1/runs": `{"session_id":"` + string(sid) + `",` + run + `}`,
+		"/v1/sessions/" + string(sid) + "/messages": `{"role":"user","content":"hi","run":{` + run + `}}`,
+	} {
+		resp, err := srv.Client().Post(srv.URL+path, "application/json", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusConflict {
+			t.Errorf("%s: status %d", path, resp.StatusCode)
+		}
+	}
+	if messages, _ := s.ListMessages(ctx, core.DefaultTenant, sid); len(messages) != 0 {
+		t.Fatalf("stored %+v", messages)
+	}
+}

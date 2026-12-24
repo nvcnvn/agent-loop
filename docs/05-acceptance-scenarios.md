@@ -30,6 +30,8 @@
    answer counts, once, whatever process executes the run (`TestAgentHearsMessagesWhileItWorks`,
    `TestMessageWhileWaitingForApprovalIsHeardAfterwards`,
    `TestMessageToAQueuedRunIsHeardOnceAndByLaterRunsAsHistory`).
+10. A run started while another of its session is going runs beside it, waits, is refused or takes its
+    place, as asked (`TestStartInABusySession`, `storetest.Queue`).
 
 ## Sequential Multi-Agent Workflow
 

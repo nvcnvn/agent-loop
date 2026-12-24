@@ -44,6 +44,8 @@ type StartRunInput struct {
 	Images   map[string]model.Image
 	Limits   core.Limits
 	Metadata map[string]any
+	// OnActive is what the start does when a run of the session is going already; zero means OnActiveParallel.
+	OnActive OnActive
 
 	history []model.Message
 	parent  core.RunID
@@ -296,7 +298,7 @@ func (o *Orchestrator) prepareRun(ctx context.Context, in *StartRunInput) (core.
 		}
 	}
 	in.plan = p
-	return "", nil
+	return "", o.checkOnActive(ctx, *in)
 }
 
 // startedBefore returns the run that already used in's idempotency key, if any.
@@ -333,11 +335,12 @@ func (o *Orchestrator) createRun(ctx context.Context, in StartRunInput) (core.Ru
 		Workflow:       workflow,
 		Agents:         agentsToStore(in),
 		Input:          input,
+		InTurn:         in.OnActive == OnActiveEnqueue || in.OnActive == OnActiveInterrupt,
 	}
 	queued := stateEvent(in.scope(run.ID, ""), core.RunQueued, "started")
 	queued.ActorID, queued.ID = in.PrincipalID, core.EventID(core.NewID())
 	completeEvent(&queued)
-	change := store.Change{TenantID: in.TenantID, RunID: run.ID, Create: &run, Events: []core.Event{queued}}
+	change := store.Change{TenantID: in.TenantID, RunID: run.ID, Create: &run, WhenIdle: in.OnActive == OnActiveReject, Events: []core.Event{queued}}
 	for name, img := range in.Images {
 		change.Artifacts = append(change.Artifacts, store.Artifact{
 			TenantID: in.TenantID, SessionID: in.SessionID, RunID: run.ID,
@@ -356,6 +359,9 @@ func (o *Orchestrator) createRun(ctx context.Context, in StartRunInput) (core.Ru
 	}
 	if err != nil {
 		return "", err
+	}
+	if in.OnActive == OnActiveInterrupt {
+		o.interrupt(ctx, run)
 	}
 	return run.ID, nil
 }

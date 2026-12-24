@@ -138,6 +138,82 @@ func Queue(t *testing.T, open func() store.Store) {
 		q.next(store.Worker{Owner: "b"}, theirs)
 	})
 
+	test("turns", func(q queue) {
+		create := func(tenant core.TenantID) core.RunID {
+			id, err := q.CreateRun(ctx, store.Run{TenantID: tenant, SessionID: q.sessions[tenant], Status: core.RunQueued, InTurn: true})
+			if err != nil {
+				q.Fatal(err)
+			}
+			return id
+		}
+		q.add(core.DefaultTenant, "", core.RunPaused)
+		first := q.add(core.DefaultTenant, "", core.RunQueued)
+		second, third := create(core.DefaultTenant), create(core.DefaultTenant)
+		beside := q.add(core.DefaultTenant, "", core.RunQueued)
+		q.add(other, "", core.RunSucceeded)
+		theirs := create(other)
+		b := store.Worker{Owner: "b"}
+		if n, err := q.WaitingRuns(ctx); n != 3 || err != nil { // not second and third
+			q.Fatalf("%d runs wait for a process: %v", n, err)
+		}
+		claims := q.next(store.Worker{Owner: "a"}, first, theirs, beside)
+		if r, err := q.GetRun(ctx, core.DefaultTenant, second); err != nil || !r.InTurn {
+			q.Fatalf("%+v %v", r, err)
+		}
+		if err := q.release(claims[0], store.RunUpdate{Status: core.RunSucceeded}); err != nil {
+			q.Fatal(err)
+		}
+		q.next(b) // beside is claimed
+		if err := q.release(claims[2], store.RunUpdate{Status: core.RunRunning, WakeAt: store.Never}); err != nil {
+			q.Fatal(err)
+		}
+		q.next(b) // beside has begun
+		if _, err := q.Commit(ctx, store.Change{TenantID: core.DefaultTenant, RunID: beside, Run: store.RunUpdate{Status: core.RunFailed}}); err != nil {
+			q.Fatal(err)
+		}
+		claim := q.next(b, second)[0]
+		if err := q.release(claim, store.RunUpdate{Status: core.RunRunning}); err != nil {
+			q.Fatal(err)
+		}
+		later := q.add(core.DefaultTenant, "", core.RunRunning)
+		claims = q.next(b, second, later) // it goes on, whatever else began
+		for _, c := range claims {
+			if err := q.release(c, store.RunUpdate{Status: core.RunSucceeded}); err != nil {
+				q.Fatal(err)
+			}
+		}
+		q.next(b, third)
+	})
+
+	test("only when idle", func(q queue) {
+		q.add(core.DefaultTenant, "", core.RunPaused)
+		start := func() (core.RunID, error) {
+			run := store.Run{ID: core.RunID(core.NewID()), TenantID: core.DefaultTenant, SessionID: q.sessions[core.DefaultTenant], Status: core.RunQueued}
+			_, err := q.Commit(ctx, store.Change{TenantID: core.DefaultTenant, RunID: run.ID, Create: &run, WhenIdle: true})
+			return run.ID, err
+		}
+		for range 5 {
+			var wg sync.WaitGroup
+			started := make(chan core.RunID, 8)
+			for range 8 {
+				wg.Go(func() {
+					if id, err := start(); err == nil {
+						started <- id
+					} else if !errors.Is(err, core.ErrConflict) {
+						q.Error(err)
+					}
+				})
+			}
+			wg.Wait()
+			if len(started) != 1 {
+				q.Fatalf("%d runs started in one session", len(started))
+			}
+			if _, err := q.Commit(ctx, store.Change{TenantID: core.DefaultTenant, RunID: <-started, Run: store.RunUpdate{Status: core.RunSucceeded}}); err != nil {
+				q.Fatal(err)
+			}
+		}
+	})
+
 	test("left behind", func(q queue) {
 		run := q.add(core.DefaultTenant, "", core.RunQueued)
 		q.next(store.Worker{Owner: "a"}, run)

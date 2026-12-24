@@ -244,6 +244,7 @@
               "description": "Needs `workflow.stages` or `template`.",
               "properties": {
                 "idempotency_key": {"type": "string"},
+                "on_active": {"enum": ["parallel", "enqueue", "reject", "interrupt"]},
                 "workflow": {"$ref": "#/components/schemas/Workflow"},
                 "template": {"type": "string"},
                 "input": {"type": "object", "additionalProperties": {"type": "string"}},
@@ -408,6 +409,7 @@
           "properties": {
             "session_id": {"$ref": "#/components/schemas/ID"},
             "idempotency_key": {"type": "string"},
+            "on_active": {"enum": ["parallel", "enqueue", "reject", "interrupt"]},
             "workflow": {"$ref": "#/components/schemas/Workflow"},
             "template": {"type": "string", "description": "A workflow template from the server's config file."},
             "input": {"type": "object", "additionalProperties": {"type": "string"}},

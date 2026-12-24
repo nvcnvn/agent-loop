@@ -107,6 +107,8 @@ Chat-style sessions require:
   of them, between the instructions and the prompt.
 - [x] Posting a human message can start a run (with the message as input), continue one whose
   agent asked a question with `ask_human`, or reach the agents of one that is going.
+- [x] A run started in a session that has one going runs beside it, waits for it, is refused or
+  replaces it (`on_active`).
 
 ### 5.2 Message Model
 

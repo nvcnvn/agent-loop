@@ -2,6 +2,7 @@ package pg
 
 import (
 	"context"
+	"fmt"
 	"slices"
 
 	"github.com/jackc/pgx/v5"
@@ -18,6 +19,11 @@ func (s *Store) Commit(ctx context.Context, c store.Change) ([]core.Event, error
 	defer tx.Rollback(ctx)
 	if err := lockSessions(ctx, tx, sessionsOf(c)); err != nil {
 		return nil, err
+	}
+	if c.WhenIdle {
+		if err := sessionIsIdle(ctx, tx, c.Create.SessionID); err != nil {
+			return nil, err
+		}
 	}
 	if c.Create != nil {
 		if err := s.insertRun(ctx, tx, *c.Create); err != nil {
@@ -73,6 +79,22 @@ func (s *Store) Commit(ctx context.Context, c store.Change) ([]core.Event, error
 		}
 	}
 	return out, mapErr(tx.Commit(ctx))
+}
+
+// sessionIsIdle fails with core.ErrConflict while a run of the session is
+// unfinished and not paused. The lock lets one change that asks this at a time go on.
+func sessionIsIdle(ctx context.Context, tx pgx.Tx, session core.SessionID) error {
+	if _, err := tx.Exec(ctx, `SELECT 1 FROM sessions WHERE session_id=$1 FOR NO KEY UPDATE`, string(session)); err != nil {
+		return mapErr(err)
+	}
+	var busy bool
+	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM runs WHERE session_id=$1 AND `+unfinished+`)`, string(session)).Scan(&busy); err != nil {
+		return mapErr(err)
+	}
+	if busy {
+		return fmt.Errorf("a run of the session is unfinished: %w", core.ErrConflict)
+	}
+	return nil
 }
 
 // sessionsOf lists the sessions the change writes into.

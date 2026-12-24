@@ -34,15 +34,15 @@ func (s *Store) insertRun(ctx context.Context, tx pgx.Tx, r store.Run) error {
 		INSERT INTO runs (run_id, tenant_id, session_id, parent_run_id, status,
 		                  limits, usage_totals, failure_reason, idempotency_key,
 		                  workflow, agents, input, output, queued_at, started_at, ended_at, started_by, updated_at,
-		                  owner, lease_until, lease_token, workflow_name)
+		                  owner, lease_until, lease_token, workflow_name, in_turn)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17, now(),
 		        $18, CASE WHEN $18::text IS NULL THEN NULL ELSE now() + make_interval(secs => $19) END,
-		        CASE WHEN $18::text IS NULL THEN 0 ELSE $20::bigint END, $21)`,
+		        CASE WHEN $18::text IS NULL THEN 0 ELSE $20::bigint END, $21, $22)`,
 		string(r.ID), string(r.TenantID), string(r.SessionID), nullableUUID(string(r.ParentRunID)),
 		string(cmp.Or(r.Status, core.RunQueued)), limits, usage, cleanText(r.FailureReason), nullable(r.IdempotencyKey),
 		nullableJSON(r.Workflow), nullableJSON(r.Agents), nullableJSON(s.Sealer.json("runs.input", r.Input)), nullableJSON(s.Sealer.json("runs.output", r.Output)),
 		orNow(r.QueuedAt), nullableTime(r.StartedAt), nullableTime(r.EndedAt), nullableUUID(string(r.StartedBy)),
-		nullable(r.Owner), time.Until(r.LeaseUntil).Seconds(), store.FirstToken, cleanText(r.WorkflowName()),
+		nullable(r.Owner), time.Until(r.LeaseUntil).Seconds(), store.FirstToken, cleanText(r.WorkflowName()), r.InTurn,
 	)
 	return mapErr(err)
 }
@@ -120,7 +120,7 @@ func (s *Store) GetRun(ctx context.Context, tenant core.TenantID, id core.RunID)
 	row := s.pool.QueryRow(ctx, `
 		SELECT run_id, tenant_id, session_id, parent_run_id, status, limits, usage_totals,
 		       failure_reason, idempotency_key, workflow, agents, input, output,
-		       queued_at, started_at, ended_at, started_by, owner, lease_until, cancel_requested
+		       queued_at, started_at, ended_at, started_by, owner, lease_until, cancel_requested, in_turn
 		FROM runs WHERE run_id=$1 AND tenant_id=$2`, string(id), string(tenant))
 	return s.scanRun(row)
 }
@@ -146,7 +146,7 @@ func (s *Store) queryRuns(ctx context.Context, where string, args ...any) ([]sto
 	rows, err := s.pool.Query(ctx, `
 		SELECT run_id, tenant_id, session_id, parent_run_id, status, limits, usage_totals,
 		       failure_reason, idempotency_key, workflow, agents, input, output,
-		       queued_at, started_at, ended_at, started_by, owner, lease_until, cancel_requested
+		       queued_at, started_at, ended_at, started_by, owner, lease_until, cancel_requested, in_turn
 		FROM runs `+where+` ORDER BY queued_at`, args...)
 	if err != nil {
 		return nil, mapErr(err)
@@ -175,7 +175,7 @@ func (s *Store) FindByIdempotency(ctx context.Context, tenant core.TenantID, key
 	row := s.pool.QueryRow(ctx, `
 		SELECT run_id, tenant_id, session_id, parent_run_id, status, limits, usage_totals,
 		       failure_reason, idempotency_key, workflow, agents, input, output,
-		       queued_at, started_at, ended_at, started_by, owner, lease_until, cancel_requested
+		       queued_at, started_at, ended_at, started_by, owner, lease_until, cancel_requested, in_turn
 		FROM runs WHERE tenant_id=$1 AND idempotency_key=$2`, string(tenant), key)
 	return s.scanRun(row)
 }
@@ -196,7 +196,7 @@ func (s *Store) scanRun(row rowScanner) (store.Run, error) {
 	)
 	if err := row.Scan(&rid, &tid, &sid, &parent, &status, &limits, &usage,
 		&out.FailureReason, &idem, &workflow, &agents, &in, &output,
-		&out.QueuedAt, &started, &ended, &startedBy, &owner, &leaseUntil, &out.CancelRequested); err != nil {
+		&out.QueuedAt, &started, &ended, &startedBy, &owner, &leaseUntil, &out.CancelRequested, &out.InTurn); err != nil {
 		return store.Run{}, mapErr(err)
 	}
 	out.ID = core.RunID(rid)

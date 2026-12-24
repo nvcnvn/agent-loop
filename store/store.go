@@ -65,12 +65,14 @@ type Run struct {
 	Usage          core.Usage       `json:"usage"`
 	FailureReason  string           `json:"failure_reason,omitempty"`
 	IdempotencyKey string           `json:"idempotency_key,omitempty"`
-	QueuedAt       time.Time        `json:"queued_at"`
-	StartedAt      time.Time        `json:"started_at"`
-	EndedAt        time.Time        `json:"ended_at"`
-	Workflow       json.RawMessage  `json:"workflow,omitempty"`
-	Input          json.RawMessage  `json:"input,omitempty"`
-	Output         json.RawMessage  `json:"output,omitempty"`
+	// InTurn makes the run begin only when no other run of its session is going or was queued before it.
+	InTurn    bool            `json:"in_turn,omitempty"`
+	QueuedAt  time.Time       `json:"queued_at"`
+	StartedAt time.Time       `json:"started_at"`
+	EndedAt   time.Time       `json:"ended_at"`
+	Workflow  json.RawMessage `json:"workflow,omitempty"`
+	Input     json.RawMessage `json:"input,omitempty"`
+	Output    json.RawMessage `json:"output,omitempty"`
 	// Agents are the definitions, by name, of the agents the run started with.
 	Agents json.RawMessage `json:"-"`
 	// Owner is the process executing the run while LeaseUntil has not passed.
@@ -87,6 +89,9 @@ func (r Run) WorkflowName() string {
 	_ = json.Unmarshal(r.Workflow, &wf)
 	return wf.Name
 }
+
+// Active reports whether the run executes, or will without a person resuming it.
+func (r Run) Active() bool { return !r.Status.Terminal() && r.Status != core.RunPaused }
 
 // Task is the stored shape of a task.
 type Task struct {
@@ -204,7 +209,8 @@ type RunStore interface {
 	// with fewer runs executing go first, then runs queued earlier. It returns
 	// core.ErrNotFound when there is none.
 	NextRun(ctx context.Context, w Worker) (Claim, error)
-	// WaitingRuns counts the queued runs that no process holds.
+	// WaitingRuns counts the queued runs that no process holds and
+	// that wait for no other run of their session.
 	WaitingRuns(ctx context.Context) (int, error)
 	// WatchRuns signals when a run may have become claimable, until stop is called.
 	WatchRuns() (wake <-chan struct{}, stop func())
