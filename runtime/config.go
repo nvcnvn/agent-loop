@@ -3,7 +3,7 @@ package runtime
 import (
 	"bytes"
 	"cmp"
-	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"fmt"
 	"os"
@@ -147,9 +147,7 @@ func ExpandEnv(data []byte) ([]byte, error) {
 // ParseConfig decodes a JSON config and checks its agents and workflows against each other.
 func ParseConfig(data []byte) (Config, error) {
 	var c Config
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&c); err != nil {
+	if err := core.DecodeJSON(bytes.NewReader(data), &c, jsonv2.RejectUnknownMembers(true)); err != nil {
 		return Config{}, err
 	}
 	return c, c.Validate()

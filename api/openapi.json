@@ -683,7 +683,7 @@
     },
     "schemas": {
       "ID": {"type": "string", "format": "uuid"},
-      "Duration": {"type": "integer", "format": "int64", "description": "Nanoseconds."},
+      "Duration": {"type": ["string", "integer"], "format": "int64", "description": "Text such as `30s`, `1m30s` or `2h`, or nanoseconds. Answers give nanoseconds."},
       "Time": {"type": "string", "format": "date-time"},
       "Error": {
         "type": "object", "required": ["code", "message", "retryable"],

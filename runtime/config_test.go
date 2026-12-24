@@ -19,9 +19,9 @@ func TestConfigSetsLimitsPoolAndTools(t *testing.T) {
 	t.Setenv("AGENT_LOOP_TEST_QUEUE", "7")
 	data, err := runtime.ExpandEnv([]byte(`{
 		"agents": [{"name": "ag", "tools": ["slow"]}],
-		"limits": {"default": {"max_tool_calls": 3}, "max": {"max_tool_calls": 10, "max_runtime": 60000000000}},
+		"limits": {"default": {"max_tool_calls": 3}, "max": {"max_tool_calls": 10, "max_runtime": "1m"}},
 		"concurrency": {"max_active_runs": 2, "max_queued_runs": ${AGENT_LOOP_TEST_QUEUE}, "per_tenant": 1, "per_tool": 4},
-		"approval_timeout": 1000000000, "idle_warn_after": 0, "max_history_messages": 9,
+		"approval_timeout": "1s", "idle_warn_after": 0, "max_history_messages": 9,
 		"tool_retry": {"max_attempts": 1},
 		"tool_policy": {"timeouts": {"slow": 20000000}},
 		"workflows": [{"name": "w", "stages": [{"name": "s", "agents": [{"name": "ag", "prompt": "go $notavar"}]}]}]

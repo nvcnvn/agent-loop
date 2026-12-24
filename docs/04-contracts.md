@@ -247,8 +247,9 @@ Required behavior:
 
 A workflow is JSON (`runtime.Workflow`). A client sends it as `workflow` in `POST /v1/runs`, or
 starts a named template from the server's config file (§4) with `"template": "<name>"`. The run
-stores the definition it started with, so later config changes do not affect it. Durations are
-nanoseconds, as in `limits`.
+stores the definition it started with, so later config changes do not affect it. A duration,
+here and wherever a request or the config file has one, is text such as `"30s"`, `"1m30s"` or `"2h"`,
+or a number of nanoseconds; answers give nanoseconds.
 
 ```json
 {
@@ -257,7 +258,7 @@ nanoseconds, as in `limits`.
   "stages": [
     {"name": "requirements", "agents": [{"name": "analyst", "prompt": "Specify {{input.feature}}."}]},
     {"name": "code", "agents": [{"name": "coder", "prompt": "Implement {{stage.requirements}}\nReview: {{feedback}}"}],
-     "retry": {"max_attempts": 2, "backoff": 1000000000}, "timeout": 600000000000},
+     "retry": {"max_attempts": 2, "backoff": "1s"}, "timeout": "10m"},
     {"name": "review", "agents": [{"name": "reviewer", "prompt": "Review {{stage.code}}. Start with APPROVED or REJECTED."}],
      "hand_back": {"when": "^REJECTED", "to": "code", "max_times": 3}},
     {"name": "test", "agents": [{"name": "tester", "prompt": "Test {{stage.code}}."}], "approve_output": true}
@@ -321,8 +322,8 @@ not ask for, `max` caps what it may), the worker pool (`concurrency`: `max_activ
 `per_tool` bounds), `approval_timeout`, `idle_warn_after`,
 `max_history_messages`, `tool_retry`, the `retention` of idle sessions and of memories
 (`{"sessions", "memories"}`, durations; `cmd/agent-loop` applies it at startup and every hour), the
-MCP servers (`mcp_servers`, and `tenant_mcp_servers` per tenant), in `visibility` which event visibilities each role reads, and in `redact` more patterns
-that logs and traces hide (§9). Durations are nanoseconds.
+MCP servers (`mcp_servers`, and `tenant_mcp_servers` per tenant), in `visibility` which event
+visibilities each role reads, and in `redact` more patterns that logs and traces hide (§9).
 
 `${NAME}` anywhere in the file, an MCP header included, is replaced by the environment variable
 `NAME` before parsing (an unset one stops startup), so values and secrets can come from the
@@ -342,7 +343,7 @@ but not lift them, and a `default` above `max` is capped to it.
 {
   "agents": [
     {"name": "lead", "role": "plans the research", "instructions": "Split the question, then delegate.",
-     "children": ["researcher"], "max_tool_loops": 6, "timeout": 120000000000},
+     "children": ["researcher"], "max_tool_loops": 6, "timeout": "2m"},
     {"name": "researcher", "role": "finds facts", "tools": ["echo"]}
   ],
   "workflows": [
@@ -352,7 +353,7 @@ but not lift them, and a `default` above `max` is capped to it.
   "tool_policy": {"approve_side_effects": ["write_external", "dangerous"]},
   "loop_response": "pause",
   "approve_above": {"total_tokens": 200000},
-  "limits": {"default": {"max_tool_calls": 32}, "max": {"max_runtime": 1800000000000}},
+  "limits": {"default": {"max_tool_calls": 32}, "max": {"max_runtime": "30m"}},
   "concurrency": {"max_active_runs": 32, "max_queued_runs": 512, "per_tenant": 8},
   "visibility": {"member": ["public", "participant", "internal"]},
   "redact": ["acct-[0-9]{8}"]
@@ -439,7 +440,7 @@ MCP servers are listed under `mcp_servers` in the `-config` file (§4):
   {"name": "files", "command": ["/usr/local/bin/files-mcp", "--root", "/srv/data"]},
   {"name": "tickets", "url": "https://mcp.example.com/mcp",
    "headers": {"Authorization": "Bearer ${TICKETS_TOKEN}"},
-   "timeout": 20000000000, "max_retries": 2, "break_after": 5, "break_for": 30000000000}
+   "timeout": "20s", "max_retries": 2, "break_after": 5, "break_for": "30s"}
 ]
 ```
 
@@ -542,8 +543,8 @@ file) decides for each tool whether agents may call it and whether each call wai
 ```json
 "tool_policy": {"allowlist": [], "denylist": ["shell.exec"], "approval_required": ["orders.refund"],
                 "deny_side_effects": ["dangerous"], "approve_side_effects": ["write_external"],
-                "budgets": {"search.web": {"max_calls": 20, "max_time": 60000000000, "max_cost_units": 500}},
-                "timeouts": {"search.web": 10000000000}}
+                "budgets": {"search.web": {"max_calls": 20, "max_time": "1m", "max_cost_units": 500}},
+                "timeouts": {"search.web": "10s"}}
 ```
 
 - A tool is denied when `denylist` names it, its side-effect level is in `deny_side_effects`, or

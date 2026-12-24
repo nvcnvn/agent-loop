@@ -39,7 +39,7 @@ func TestResumeWithHigherLimits(t *testing.T) {
 	}{
 		{`{"limits":{"max_model_calls":"many"}}`, http.StatusBadRequest, core.RunPaused},
 		{``, http.StatusAccepted, core.RunPaused},
-		{`{"limits":{"max_model_calls":2}}`, http.StatusAccepted, core.RunSucceeded},
+		{`{"limits":{"max_model_calls":2,"max_runtime":"1h"}}`, http.StatusAccepted, core.RunSucceeded},
 	} {
 		if res, _ := orch.Wait(ctx, core.DefaultTenant, run); res.Status != core.RunPaused {
 			t.Fatalf("before %s: %+v", step.body, res)

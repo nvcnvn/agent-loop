@@ -383,9 +383,9 @@ func TestStartRunFromTemplate(t *testing.T) {
 	orch.Workflows["greet"] = runtime.Workflow{Name: "greet", Stages: []runtime.Stage{{Name: "s", Agents: []runtime.AgentStep{{Name: "echo", Prompt: "hi"}}}}}
 	sid, _ := s.CreateSession(context.Background(), store.Session{TenantID: core.DefaultTenant, CreatedBy: core.DefaultPrincipal})
 	for body, want := range map[string]int{
-		`{"session_id":"` + string(sid) + `","template":"greet"}`:   http.StatusAccepted,
-		`{"session_id":"` + string(sid) + `","template":"missing"}`: http.StatusBadRequest,
-		`{"session_id":"` + string(sid) + `"}`:                      http.StatusBadRequest,
+		`{"session_id":"` + string(sid) + `","template":"greet","limits":{"max_runtime":"30s"}}`: http.StatusAccepted,
+		`{"session_id":"` + string(sid) + `","template":"missing"}`:                              http.StatusBadRequest,
+		`{"session_id":"` + string(sid) + `"}`:                                                   http.StatusBadRequest,
 	} {
 		resp, err := srv.Client().Post(srv.URL+"/v1/runs", "application/json", strings.NewReader(body))
 		if err != nil {

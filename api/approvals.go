@@ -67,7 +67,7 @@ func (s *Server) resolveApproval(w http.ResponseWriter, r *http.Request) {
 		Decision string          `json:"decision"`
 		Payload  json.RawMessage `json:"payload"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := core.DecodeJSON(r.Body, &req); err != nil {
 		writeDecodeErr(w, err)
 		return
 	}

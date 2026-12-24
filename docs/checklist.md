@@ -31,8 +31,6 @@ days, L a week or more.
 
 ### 1. Less to write and less to read
 
-- [ ] Durations as `"30s"` (S, read). Config, workflows and limits take nanoseconds
-  (`"max_runtime": 1800000000000`). Accept strings everywhere, and keep reading stored numbers.
 - [ ] Model settings per agent (M, read). `ChatRequest.Parameters` exists but the runtime never sets it,
   so no agent can choose a temperature or output cap, and all share one provider. Add `parameters` and
   named `providers` to the config, so a strong lead can use cheap workers.

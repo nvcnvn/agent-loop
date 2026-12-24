@@ -268,7 +268,7 @@ func TestAgentsOverREST(t *testing.T) {
 		return string(out)
 	}
 	call(http.MethodPut, "/v1/agents/writer", "member", `{"instructions":"x"}`, http.StatusForbidden)
-	if out := call(http.MethodPut, "/v1/agents/writer", "admin", `{"instructions":"Write well.","tools":["echo"]}`, http.StatusOK); !strings.Contains(out, `"version":1`) {
+	if out := call(http.MethodPut, "/v1/agents/writer", "admin", `{"instructions":"Write well.","tools":["echo"],"timeout":"90s"}`, http.StatusOK); !strings.Contains(out, `"version":1`) {
 		t.Fatalf("put: %s", out)
 	}
 	call(http.MethodPut, "/v1/agents/writer", "admin", `{"tools":["nope"]}`, http.StatusBadRequest)
@@ -276,7 +276,7 @@ func TestAgentsOverREST(t *testing.T) {
 	if out := call(http.MethodGet, "/v1/agents", "member", "", http.StatusOK); strings.Contains(out, "secret plan") || strings.Contains(out, "Write well.") || !strings.Contains(out, `"writer"`) {
 		t.Fatalf("a member's list: %s", out)
 	}
-	if out := call(http.MethodGet, "/v1/agents", "operator", "", http.StatusOK); !strings.Contains(out, "Write well.") || strings.Contains(out, "secret plan") {
+	if out := call(http.MethodGet, "/v1/agents", "operator", "", http.StatusOK); !strings.Contains(out, "Write well.") || !strings.Contains(out, `"timeout":90000000000`) || strings.Contains(out, "secret plan") {
 		t.Fatalf("an operator's list: %s", out)
 	}
 	call(http.MethodPut, "/v1/agents/critic", "admin", `{"instruction":"typo"}`, http.StatusBadRequest)

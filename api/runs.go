@@ -1,7 +1,6 @@
 package api
 
 import (
-	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -60,7 +59,7 @@ func writeRunErr(w http.ResponseWriter, err error) {
 
 func (s *Server) startRun(w http.ResponseWriter, r *http.Request) {
 	var req startRunReq
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := core.DecodeJSON(r.Body, &req); err != nil {
 		writeDecodeErr(w, err)
 		return
 	}
@@ -137,7 +136,7 @@ func (s *Server) cancelRun(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Reason string `json:"reason"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+	if err := core.DecodeJSON(r.Body, &req); err != nil && !errors.Is(err, io.EOF) {
 		writeDecodeErr(w, err)
 		return
 	}
@@ -189,7 +188,7 @@ func (s *Server) resumeRun(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Limits core.Limits `json:"limits"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+	if err := core.DecodeJSON(r.Body, &req); err != nil && !errors.Is(err, io.EOF) {
 		writeDecodeErr(w, err)
 		return
 	}

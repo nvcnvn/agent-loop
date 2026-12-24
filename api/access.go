@@ -1,7 +1,6 @@
 package api
 
 import (
-	"encoding/json"
 	"errors"
 	"net/http"
 
@@ -112,7 +111,7 @@ func (s *Server) putParticipant(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Role policy.SessionRole `json:"role"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := core.DecodeJSON(r.Body, &req); err != nil {
 		writeDecodeErr(w, err)
 		return
 	}

@@ -1,7 +1,7 @@
 package api
 
 import (
-	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"net/http"
 
@@ -30,9 +30,7 @@ func (s *Server) putAgent(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var a runtime.Agent
-	dec := json.NewDecoder(r.Body)
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&a); err != nil {
+	if err := core.DecodeJSON(r.Body, &a, jsonv2.RejectUnknownMembers(true)); err != nil {
 		writeDecodeErr(w, err)
 		return
 	}

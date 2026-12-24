@@ -2,7 +2,6 @@ package api
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"io"
 	"mime"
@@ -31,7 +30,7 @@ type ingestReq struct {
 func (s *Server) ingestDocument(w http.ResponseWriter, r *http.Request) {
 	sid := core.SessionID(r.PathValue("sid"))
 	var req ingestReq
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+	if err := core.DecodeJSON(r.Body, &req); err != nil {
 		writeDecodeErr(w, err)
 		return
 	}
@@ -45,7 +44,7 @@ func (s *Server) ingestDocument(w http.ResponseWriter, r *http.Request) {
 func (s *Server) ingestArtifact(w http.ResponseWriter, r *http.Request) {
 	aid := r.PathValue("aid")
 	var req ingestReq
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+	if err := core.DecodeJSON(r.Body, &req); err != nil && !errors.Is(err, io.EOF) {
 		writeDecodeErr(w, err)
 		return
 	}

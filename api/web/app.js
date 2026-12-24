@@ -265,7 +265,7 @@ async function sendMessage(content) {
         max_model_calls: 8,
         max_tool_calls: 8,
         max_concurrent: 2,
-        max_runtime: 900000000000,
+        max_runtime: "15m",
       },
     };
   }

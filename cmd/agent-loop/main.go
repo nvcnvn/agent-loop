@@ -18,7 +18,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
-	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"errors"
 	"flag"
 	"fmt"
@@ -204,9 +204,7 @@ func loadConfig(path string) fileConfig {
 		fatal("config "+path, err)
 	}
 	var cfg fileConfig
-	dec := json.NewDecoder(bytes.NewReader(data))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&cfg); err != nil {
+	if err := core.DecodeJSON(bytes.NewReader(data), &cfg, jsonv2.RejectUnknownMembers(true)); err != nil {
 		fatal("config "+path, err)
 	}
 	if err := cfg.Validate(); err != nil {
