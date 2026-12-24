@@ -12,6 +12,7 @@ services.
 - [PostgreSQL schema sketch](docs/02-postgres-schema.sql)
 - [Go interface contracts](docs/03-go-interfaces.md)
 - [Development contracts and test scenarios](docs/04-contracts-and-tests.md)
+- [Improvement checklist](docs/checklist.md)
 
 ## What is implemented
 

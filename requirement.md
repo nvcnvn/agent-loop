@@ -506,12 +506,7 @@ The product vision is met when the framework can:
 
 - Artifacts: stored inline in PostgreSQL, and refused above `max_artifact_bytes` (10 MiB by default).
 
-Still open:
-- Object storage for artifacts too large to keep inline.
-- A request correlation ID on REST errors and logs.
-- Telling a store failure apart from an invalid request when a run starts: `POST /v1/runs` answers
-  both with 400 `validation_error`.
-- Fencing every write of a run by its lease: only the final status is checked against it.
+Known gaps, and what is planned next, are in [docs/checklist.md](docs/checklist.md).
 
 ## 18. First Implementation Milestones
 
