@@ -213,8 +213,12 @@ func Commits(t *testing.T, s store.Store) {
 	if r, _ := s.GetRun(ctx, core.DefaultTenant, run); !r.EndedAt.IsZero() || r.FailureReason != "" {
 		t.Fatalf("reopened run %+v", r)
 	}
+	unfinished.Run.Limits = &core.Limits{MaxToolCalls: 7}
 	if _, err := s.Commit(ctx, unfinished); err != nil {
 		t.Fatalf("change of an unfinished run: %v", err)
+	}
+	if r, _ := s.GetRun(ctx, core.DefaultTenant, run); r.Limits != *unfinished.Run.Limits || r.Status != core.RunQueued {
+		t.Fatalf("run with other limits %+v", r)
 	}
 }
 

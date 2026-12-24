@@ -106,7 +106,7 @@ func TestRecoverResumesInterruptedRun(t *testing.T) {
 			t.Fatalf("interrupted task status=%s want completed", task.Status)
 		}
 	}
-	if err := orch.Resume(ctx, core.DefaultTenant, runID, core.DefaultPrincipal); !errors.Is(err, core.ErrConflict) {
+	if err := orch.Resume(ctx, core.DefaultTenant, runID, core.DefaultPrincipal, core.Limits{}); !errors.Is(err, core.ErrConflict) {
 		t.Fatalf("resume of finished run err=%v want ErrConflict", err)
 	}
 	events, err := s.ListRunEvents(ctx, core.DefaultTenant, runID, 0, 0)

@@ -364,7 +364,7 @@ but not lift them, and a `default` above `max` is capped to it.
   as a task with the caller's task as its parent and one more level of depth, and its answer comes
   back as the tool result `{"agent", "answer"}`. Delegate calls in one model response run
   concurrently, up to `max_concurrent`. A delegated task counts as a tool call and a sub-agent; an
-  exhausted budget fails the run. A call naming an agent outside `children` is refused back to the
+  exhausted budget pauses the run. A call naming an agent outside `children` is refused back to the
   model, and agents at depth `max_depth` are not offered the tool.
 
 Tenants define more agents over the API, in the same JSON without `name` (taken from the path):
@@ -494,7 +494,7 @@ Two kinds of replay use them:
 - **Strict replay** (`runtime.Replay`) rebuilds the run's terminal state from its events and checks
   it against the stored run.
 - **Re-execution** (`Orchestrator.ReExecute`, `POST /v1/runs/{rid}/reexecute`) runs the run again
-  through the current runtime, as a child run (`parent_run_id`) in a new session that holds the
+  through the current runtime, once it has ended or paused, as a child run (`parent_run_id`) in a new session that holds the
   history the original saw. Every model call is answered with the response recorded for an
   identical request, and every tool call with the result recorded for the same tool and input, in
   recorded order, with its recorded cost; approvals are not asked again, since their outcome is in
@@ -545,7 +545,14 @@ The rest of the policy matrix:
 - model budget
 - wall-clock deadline
 
-Budget enforcement should reserve before execution and commit or release afterward.
+A run that uses up its model calls, tool calls, sub-agents, tokens or cost units stops in `paused`, with
+the budget as its `failure_reason`, whatever the `failure_policy` of its stage. `POST
+/v1/runs/{rid}/resume` with `{"limits": {"max_model_calls": 100}}` sets new limits, up to the server's
+maximum, and the run goes on after its last stored step; without them it pauses again at the next
+thing it has no budget for. Calls and sub-agents are reserved before they start. What a call spends is
+known only afterwards, so the call that crosses a token or cost limit is stored and used.
+Calls that other agents of the run were making at that moment are cut off, and repeated after the resume
+like those of a process that died.
 
 Loop detection (`policy.LoopDetector`) catches a run that is not making progress:
 - `repeated_tool_call`: the same tool called with the same input 5 times in the run;

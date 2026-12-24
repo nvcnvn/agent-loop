@@ -82,7 +82,7 @@ func TestTenantAgentsResumeAndReExecute(t *testing.T) {
 		t.Fatalf("first attempt: %+v", res)
 	}
 	prov.Push(model.MockResponse{Content: "written"})
-	if err := orch.Resume(ctx, core.DefaultTenant, res.RunID, core.DefaultPrincipal); err != nil {
+	if err := orch.Resume(ctx, core.DefaultTenant, res.RunID, core.DefaultPrincipal, core.Limits{}); err != nil {
 		t.Fatal(err)
 	}
 	if res, err := orch.Wait(ctx, core.DefaultTenant, res.RunID); err != nil || res.Outputs["s"] != "written" {

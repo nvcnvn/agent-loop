@@ -34,8 +34,6 @@ days, L a week or more.
 - [ ] Delegate without blocking (L, read). Add `background` to `delegate`, returning a task ID, with
   tools to check, wait for, message and cancel that task. The answer reaches the parent as such a
   message, and a parked parent gives up its slot.
-- [ ] Pause at a spent budget instead of failing (M, read). Use the existing `paused` status, record why
-  it stopped, and let a resume raise the limits up to the server's maximum.
 - [ ] Say what a second run in a busy session does (S, read). Today both run at once and neither sees
   the other. Add `on_active`: `parallel` (as now, the default), `enqueue`, `reject` or `interrupt`.
 

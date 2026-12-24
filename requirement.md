@@ -316,6 +316,7 @@ Track and enforce:
 - [x] Cost reported by providers (the OpenAI-compatible adapter, from `LLM_PRICE`).
 - [x] Tool-call budget.
 - [x] Sub-agent budget.
+- [x] A spent budget pauses the run, and resuming it can raise the limit.
 - [x] Budget usage persisted on the run (`usage_totals`) after every model call and tool reservation, and
   dropped from memory when the run ends.
 

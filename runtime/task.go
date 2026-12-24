@@ -80,7 +80,7 @@ func (o *Orchestrator) runParallelStage(ctx context.Context, runID core.RunID, i
 		}
 		failures++
 		switch {
-		case policy == FailFast, errors.Is(r.err, errPaused):
+		case policy == FailFast, errors.Is(r.err, errPaused), errors.Is(r.err, core.ErrBudgetExceeded):
 			stageErr = r.err
 		case policy == Quorum && failures > len(stage.Agents)-stage.Quorum:
 			stageErr = fmt.Errorf("stage %q: %d of %d agents failed, so fewer than the quorum of %d can succeed: %w", stage.Name, failures, len(stage.Agents), stage.Quorum, r.err)

@@ -111,6 +111,9 @@ func (m *MemStore) updateRun(c Change, now time.Time) {
 	if u.Usage != nil {
 		r.Usage = *u.Usage
 	}
+	if u.Limits != nil {
+		r.Limits = *u.Limits
+	}
 	if u.Output != nil {
 		r.Output = u.Output
 	}

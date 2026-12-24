@@ -230,8 +230,7 @@ func TestFailuresRecordErrorEvents(t *testing.T) {
 	orch, s, sid = setup(t, []runtime.Agent{{Name: "a", Model: "m", Provider: prov}})
 	res, _ = runWorkflow(t, orch, runtime.StartRunInput{SessionID: sid, Limits: core.Limits{MaxSubAgents: 1}, Workflow: retried})
 	got = errorEvents(t, s, res.RunID)
-	if res.Status != core.RunFailed || len(got) != 2 || got[0]["will_retry"] != false || got[0]["code"] != "budget_exceeded" ||
-		got[1]["scope"] != "run" || got[1]["code"] != "budget_exceeded" {
+	if res.Status != core.RunPaused || len(got) != 1 || got[0]["will_retry"] != false || got[0]["code"] != "budget_exceeded" {
 		t.Fatalf("status=%s errors=%v", res.Status, got)
 	}
 
@@ -642,7 +641,7 @@ func TestResumeFailedRun(t *testing.T) {
 	ctx, cancel := waitCtx()
 	defer cancel()
 	resumer := core.PrincipalID("00000000-0000-0000-0000-0000000000b8")
-	if err := orch.Resume(ctx, core.DefaultTenant, res.RunID, resumer); err != nil {
+	if err := orch.Resume(ctx, core.DefaultTenant, res.RunID, resumer, core.Limits{}); err != nil {
 		t.Fatal(err)
 	}
 	res, err = orch.Wait(ctx, core.DefaultTenant, res.RunID)
@@ -669,7 +668,7 @@ func TestResumeFailedRun(t *testing.T) {
 	if byResumer != 1 {
 		t.Fatalf("%d state changes by the resumer, want 1", byResumer)
 	}
-	if err := orch.Resume(ctx, core.DefaultTenant, res.RunID, core.DefaultPrincipal); !errors.Is(err, core.ErrConflict) {
+	if err := orch.Resume(ctx, core.DefaultTenant, res.RunID, core.DefaultPrincipal, core.Limits{}); !errors.Is(err, core.ErrConflict) {
 		t.Fatalf("resume of a succeeded run: err=%v want ErrConflict", err)
 	}
 }
@@ -690,7 +689,7 @@ func TestCanceledRunIsNotResumed(t *testing.T) {
 	if res, _ := orch.Wait(ctx, core.DefaultTenant, runID); res.Status != core.RunCanceled {
 		t.Fatalf("status=%s", res.Status)
 	}
-	if err := orch.Resume(ctx, core.DefaultTenant, runID, core.DefaultPrincipal); !errors.Is(err, core.ErrConflict) {
+	if err := orch.Resume(ctx, core.DefaultTenant, runID, core.DefaultPrincipal, core.Limits{}); !errors.Is(err, core.ErrConflict) {
 		t.Fatalf("resume of a canceled run: err=%v want ErrConflict", err)
 	}
 }
@@ -760,7 +759,7 @@ func TestInputImagesReachTheModelAndSurviveResume(t *testing.T) {
 	prov.Push(model.MockResponse{Content: "a photo"})
 	ctx, cancel := waitCtx()
 	defer cancel()
-	if err := orch.Resume(ctx, core.DefaultTenant, res.RunID, core.DefaultPrincipal); err != nil {
+	if err := orch.Resume(ctx, core.DefaultTenant, res.RunID, core.DefaultPrincipal, core.Limits{}); err != nil {
 		t.Fatal(err)
 	}
 	if res, err = orch.Wait(ctx, core.DefaultTenant, res.RunID); err != nil {

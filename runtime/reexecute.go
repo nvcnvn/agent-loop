@@ -17,7 +17,7 @@ import (
 // ErrNotRecorded is returned when a run's events lack what re-execution needs.
 var ErrNotRecorded = errors.New("run was not recorded for re-execution")
 
-// ReExecute runs a finished run again from its stored events and waits for the
+// ReExecute runs a finished or paused run again from its stored events and waits for the
 // copy to finish. The copy has the original's workflow, input, images and
 // limits, and runs as its child (ParentRunID) in a new session holding the
 // history the original saw. Each model call is answered with the response
@@ -31,7 +31,7 @@ func (o *Orchestrator) ReExecute(ctx context.Context, tenant core.TenantID, runI
 	if err != nil {
 		return Result{}, err
 	}
-	if !run.Status.Terminal() {
+	if !run.Status.Terminal() && run.Status != core.RunPaused {
 		return Result{}, fmt.Errorf("run %s is %s: %w", runID, run.Status, core.ErrConflict)
 	}
 	events, err := o.Store.ListRunEvents(ctx, tenant, runID, 0, 0)

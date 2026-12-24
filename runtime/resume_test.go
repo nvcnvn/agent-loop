@@ -405,7 +405,7 @@ func TestRunThatKeepsKillingItsProcessFails(t *testing.T) {
 	// Someone who fixed the cause can still resume it.
 	o := oneAgent(t, s, "fixed", reply, e)
 	go o.Serve(ctx) // the last process may still claim the run and die
-	if err := o.Resume(ctx, core.DefaultTenant, run, core.DefaultPrincipal); err != nil {
+	if err := o.Resume(ctx, core.DefaultTenant, run, core.DefaultPrincipal, core.Limits{}); err != nil {
 		t.Fatal(err)
 	}
 	if res, err := o.Wait(ctx, core.DefaultTenant, run); err != nil || res.Usage.SubAgents != 1 {
@@ -716,7 +716,7 @@ func TestAShutdownKeepsTheRetriesAPersonGave(t *testing.T) {
 	if _, err := first.Wait(ctx, core.DefaultTenant, run); err == nil || asked != 3 {
 		t.Fatalf("%v after %d attempts of 3", err, asked)
 	}
-	if err := first.Resume(ctx, core.DefaultTenant, run, core.DefaultPrincipal); err != nil {
+	if err := first.Resume(ctx, core.DefaultTenant, run, core.DefaultPrincipal, core.Limits{}); err != nil {
 		t.Fatal(err)
 	}
 	<-hangs // in the second of the three new attempts
@@ -782,7 +782,7 @@ func TestResumedRunGetsItsRetriesAgain(t *testing.T) {
 	if _, err := o.Wait(ctx, core.DefaultTenant, run); err == nil {
 		t.Fatal("two failed attempts of two succeeded")
 	}
-	if err := o.Resume(ctx, core.DefaultTenant, run, core.DefaultPrincipal); err != nil {
+	if err := o.Resume(ctx, core.DefaultTenant, run, core.DefaultPrincipal, core.Limits{}); err != nil {
 		t.Fatal(err)
 	}
 	if res, err := o.Wait(ctx, core.DefaultTenant, run); err != nil || res.Usage.ModelCalls != 4 {

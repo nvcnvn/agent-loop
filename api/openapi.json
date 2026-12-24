@@ -563,9 +563,15 @@
       "post": {
         "operationId": "resumeRun",
         "summary": "Resume an interrupted, paused, failed or timed-out run",
+        "description": "`limits` replaces the given limits of a run that had ended or paused, up to the server's maximum.",
         "x-stability": "stable",
+        "requestBody": {"content": {"application/json": {"schema": {
+          "type": "object",
+          "properties": {"limits": {"$ref": "#/components/schemas/Limits"}}
+        }}}},
         "responses": {
           "202": {"description": "Resumed."},
+          "400": {"$ref": "#/components/responses/ValidationError"},
           "401": {"$ref": "#/components/responses/Unauthorized"},
           "403": {"$ref": "#/components/responses/Forbidden"},
           "404": {"$ref": "#/components/responses/NotFound"},

@@ -600,7 +600,7 @@ func (o *Orchestrator) execute(ctx context.Context, runID core.RunID, in StartRu
 		runErr = err
 		switch {
 		case err == nil:
-		case errors.Is(err, errPaused):
+		case errors.Is(err, errPaused), errors.Is(err, core.ErrBudgetExceeded):
 			finalStatus = core.RunPaused
 			failureReason = err.Error()
 		case errors.Is(err, context.Canceled):

@@ -13,7 +13,7 @@ import (
 
 // Resume puts the tenant's failed, timed-out or paused run back in the queue,
 // or an unfinished one that no live process holds; by is who asked.
-func (o *Orchestrator) Resume(ctx context.Context, tenant core.TenantID, runID core.RunID, by core.PrincipalID) error {
+func (o *Orchestrator) Resume(ctx context.Context, tenant core.TenantID, runID core.RunID, by core.PrincipalID, limits core.Limits) error {
 	run, err := o.Store.GetRun(ctx, tenant, runID)
 	if err != nil {
 		return err
@@ -35,8 +35,12 @@ func (o *Orchestrator) Resume(ctx context.Context, tenant core.TenantID, runID c
 	}
 	if err == nil {
 		if run.Status.Terminal() || run.Status == core.RunPaused {
-			reopened := scope{tenant: tenant, session: run.SessionID, run: runID}.event(core.EvRunStateChanged, core.VisibilityPublic,
-				map[string]any{"status": core.RunQueued, "reason": runReopened, "runtime": run.Usage.Runtime})
+			about := map[string]any{"status": core.RunQueued, "reason": runReopened, "runtime": run.Usage.Runtime}
+			if limits != (core.Limits{}) {
+				limits = limits.Fill(run.Limits).Defaults().Cap(o.MaxLimits)
+				change.Run.Limits, about["limits"] = &limits, limits
+			}
+			reopened := scope{tenant: tenant, session: run.SessionID, run: runID}.event(core.EvRunStateChanged, core.VisibilityPublic, about)
 			reopened.ActorID = by
 			completeEvent(&reopened)
 			change.Run.Status, change.Events = core.RunQueued, []core.Event{reopened}
@@ -128,7 +132,7 @@ func (o *Orchestrator) restoreBudget(run store.Run, prior *progress) {
 	// counts can include some that never came to be.
 	usage.SubAgents, usage.ToolCalls = int64(prior.total), prior.called
 	o.Budget.Init(run.ID, run.Limits)
-	_ = o.Budget.Commit(run.ID, usage) // over budget already: the next reservation fails the run
+	_ = o.Budget.Commit(run.ID, usage) // over budget already: the next reservation pauses the run
 	for name, use := range prior.tools {
 		o.Budget.RestoreTool(run.ID, name, use.calls, use.took, use.cost)
 	}

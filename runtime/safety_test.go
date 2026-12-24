@@ -103,7 +103,7 @@ func TestLoopPausesRun(t *testing.T) {
 	}
 
 	prov.Push(model.MockResponse{Content: "done"})
-	if err := orch.Resume(ctx, core.DefaultTenant, res.RunID, core.DefaultPrincipal); err != nil {
+	if err := orch.Resume(ctx, core.DefaultTenant, res.RunID, core.DefaultPrincipal, core.Limits{}); err != nil {
 		t.Fatal(err)
 	}
 	if res, err := orch.Wait(ctx, core.DefaultTenant, res.RunID); err != nil || res.Outputs["s"] != "done" {

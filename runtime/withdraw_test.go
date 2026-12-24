@@ -37,12 +37,12 @@ func always(r model.ChatResponse) replyFunc {
 	return func(model.ChatRequest) model.ChatResponse { return r }
 }
 
-// failsWhileAsking waits until the run asks a person, lets something else of it fail, and expects the run to end.
+// failsWhileAsking waits until the run asks a person, lets something else of it fail, and expects the run to stop.
 func failsWhileAsking(ctx context.Context, t *testing.T, s store.Store, o *runtime.Orchestrator, run core.RunID, release chan struct{}) {
 	t.Helper()
 	id := questions(ctx, t, s, run, 1)[0].ID
 	close(release)
-	if res, err := o.Wait(ctx, core.DefaultTenant, run); res.Status != core.RunFailed {
+	if res, err := o.Wait(ctx, core.DefaultTenant, run); res.Status != core.RunPaused && res.Status != core.RunFailed {
 		t.Fatalf("the run is still waiting for a person: %+v %v", res, err)
 	}
 	if a, _ := s.GetApproval(ctx, core.DefaultTenant, id); a.Status != "canceled" {
@@ -110,7 +110,7 @@ func TestNoCallOfATakenToolSlotStartsAfterAFailedOne(t *testing.T) {
 	}}, parallel), runtime.Agent{Name: "a", Model: "m", Tools: []string{"spend"}, Provider: always(callTools(`spend {"n":1}`, `spend {"n":2}`, `spend {"n":3}`))})
 	o.Concurrency.PerTool = 1
 	run := startRun(ctx, t, s, o, oneStage("a"), core.Limits{})
-	if res, _ := o.Wait(ctx, core.DefaultTenant, run); ran.Load() != 1 || res.Status != core.RunFailed {
+	if res, _ := o.Wait(ctx, core.DefaultTenant, run); ran.Load() != 1 || res.Status != core.RunPaused {
 		t.Fatalf("%d calls ran: %+v", ran.Load(), res)
 	}
 }

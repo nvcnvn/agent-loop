@@ -66,7 +66,7 @@ func TestResumeKeepsCountingToolLoops(t *testing.T) {
 				if tc.succeeds {
 					return
 				}
-				if err := second.Resume(ctx, core.DefaultTenant, run, core.DefaultPrincipal); err != nil {
+				if err := second.Resume(ctx, core.DefaultTenant, run, core.DefaultPrincipal, core.Limits{}); err != nil {
 					t.Fatal(err)
 				}
 				if _, _ = second.Wait(ctx, core.DefaultTenant, run); stored.Load() != 6 {
@@ -144,7 +144,7 @@ func TestResumeRunsAgainTheCallThatFailedTheRun(t *testing.T) {
 	if res, _ := o.Wait(ctx, core.DefaultTenant, run); res.Status != core.RunTimedOut {
 		t.Fatalf("%+v", res)
 	}
-	if err := o.Resume(ctx, core.DefaultTenant, run, core.DefaultPrincipal); err != nil {
+	if err := o.Resume(ctx, core.DefaultTenant, run, core.DefaultPrincipal, core.Limits{}); err != nil {
 		t.Fatal(err)
 	}
 	if res, err := o.Wait(ctx, core.DefaultTenant, run); err != nil || calls != 2 {

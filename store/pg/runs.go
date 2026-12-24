@@ -84,12 +84,16 @@ func lockRun(ctx context.Context, tx pgx.Tx, c store.Change) error {
 
 func (s *Store) updateRun(ctx context.Context, tx pgx.Tx, c store.Change) error {
 	u := c.Run
-	if u.Status == "" && u.Usage == nil && u.Output == nil && !u.Release && !c.Advances() {
+	if u.Status == "" && u.Usage == nil && u.Limits == nil && u.Output == nil && !u.Release && !c.Advances() {
 		return nil
 	}
 	var usage []byte
 	if u.Usage != nil {
 		usage, _ = json.Marshal(u.Usage)
+	}
+	var limits []byte
+	if u.Limits != nil {
+		limits, _ = json.Marshal(u.Limits)
 	}
 	_, err := tx.Exec(ctx, `
 		UPDATE runs SET
@@ -104,10 +108,11 @@ func (s *Store) updateRun(ctx context.Context, tx pgx.Tx, c store.Change) error 
 			lease_until=CASE WHEN $8 THEN NULL ELSE lease_until END,
 			lease_token=lease_token + CASE WHEN $8 THEN 1 ELSE 0 END,
 			wake_at=CASE WHEN $8 THEN $9::timestamptz ELSE wake_at END,
+			limits=coalesce($10::jsonb, limits),
 			updated_at=now()
 		WHERE run_id=$1`,
 		string(c.RunID), string(u.Status), cleanText(u.Reason), u.Status.Terminal(),
-		nullableJSON(usage), nullableJSON(s.Sealer.json("runs.output", u.Output)), c.Advances(), u.Release, nullableTime(u.WakeAt))
+		nullableJSON(usage), nullableJSON(s.Sealer.json("runs.output", u.Output)), c.Advances(), u.Release, nullableTime(u.WakeAt), nullableJSON(limits))
 	return mapErr(err)
 }
 

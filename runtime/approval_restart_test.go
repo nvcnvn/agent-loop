@@ -287,7 +287,7 @@ func TestResumeAsksOnlyRefusedGatesAgain(t *testing.T) {
 	for o.ActiveRuns() > 0 {
 		time.Sleep(time.Millisecond)
 	}
-	if err := o.Resume(ctx, core.DefaultTenant, run, core.DefaultPrincipal); err != nil {
+	if err := o.Resume(ctx, core.DefaultTenant, run, core.DefaultPrincipal, core.Limits{}); err != nil {
 		t.Fatal(err)
 	}
 	asked := questions(ctx, t, s, run, 3)

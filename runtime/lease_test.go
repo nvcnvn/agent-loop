@@ -69,7 +69,7 @@ func TestRunsLeasedAcrossProcesses(t *testing.T) {
 		if n, err := b.Recover(ctx); n != 0 || err != nil {
 			t.Fatalf("b took over a live run: %d %v", n, err)
 		}
-		if err := b.Resume(ctx, core.DefaultTenant, runID, core.DefaultPrincipal); !errors.Is(err, core.ErrConflict) {
+		if err := b.Resume(ctx, core.DefaultTenant, runID, core.DefaultPrincipal, core.Limits{}); !errors.Is(err, core.ErrConflict) {
 			t.Fatalf("b resumed a's run: %v", err)
 		}
 		if err := b.Cancel(ctx, core.DefaultTenant, runID, core.DefaultPrincipal, "stop"); err != nil {

@@ -197,7 +197,7 @@ func TestRetryPastTheRunsToolCallsGoesBackToTheModel(t *testing.T) {
 	}
 }
 
-// Acceptance: §Persistence and Replay #5 – a tool's cost that ends the run ends its re-execution alike.
+// Acceptance: §Persistence and Replay #5 – a tool's cost that stops the run stops its re-execution alike.
 func TestReExecuteToolCostOverrun(t *testing.T) {
 	prov := callsTool("pricey", 1)
 	orch, _, sid := setup(t, []runtime.Agent{{Name: "ag", Model: "m", Provider: prov, Tools: []string{"pricey"}}})
@@ -208,7 +208,7 @@ func TestReExecuteToolCostOverrun(t *testing.T) {
 		t.Fatal(err)
 	}
 	res, _ := runWorkflow(t, orch, runtime.StartRunInput{SessionID: sid, Workflow: oneStage("ag"), Limits: core.Limits{MaxCostUnits: 4}})
-	if res.Status != core.RunFailed || !strings.Contains(res.FailureReason, "cost units") {
+	if res.Status != core.RunPaused || !strings.Contains(res.FailureReason, "cost units") {
 		t.Fatalf("res=%+v", res)
 	}
 	ctx, cancel := waitCtx()

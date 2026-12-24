@@ -184,7 +184,14 @@ func (s *Server) resumeRun(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.allowRun(w, r, rid, needWrite); !ok {
 		return
 	}
-	switch err := s.Orch.Resume(r.Context(), tenantOf(r), rid, principalOf(r)); {
+	var req struct {
+		Limits core.Limits `json:"limits"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+		writeDecodeErr(w, err)
+		return
+	}
+	switch err := s.Orch.Resume(r.Context(), tenantOf(r), rid, principalOf(r), req.Limits); {
 	case errors.Is(err, core.ErrNotFound):
 		writeErr(w, http.StatusNotFound, "not_found", err.Error())
 	case errors.Is(err, core.ErrConflict):

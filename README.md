@@ -107,8 +107,8 @@ curl -X POST http://localhost:8080/v1/runs \
 ```
 
 The workflow and config formats are in
-[docs/04-contracts.md](docs/04-contracts.md) §3 to §5. A failed or timed-out run
-can be resumed with `POST /v1/runs/<run_id>/resume`.
+[docs/04-contracts.md](docs/04-contracts.md) §3 to §5. A failed, timed-out or
+paused run can be resumed with `POST /v1/runs/<run_id>/resume`, with higher `limits` if a budget ran out.
 
 To export traces, point the server at an OTLP/HTTP collector, for example a local Jaeger:
 

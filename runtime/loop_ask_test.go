@@ -75,7 +75,7 @@ func TestResumeLetsAHandBackLoopCarryOn(t *testing.T) {
 			looped := drafts.Load()
 			good.Store(true)
 			second := process("second")
-			if err := second.Resume(ctx, core.DefaultTenant, run, core.DefaultPrincipal); err != nil {
+			if err := second.Resume(ctx, core.DefaultTenant, run, core.DefaultPrincipal, core.Limits{}); err != nil {
 				t.Fatal(err)
 			}
 			if res, err := second.Wait(ctx, core.DefaultTenant, run); err != nil || res.Outputs["s"] != "good" || drafts.Load() != looped+1 {
@@ -101,7 +101,7 @@ func TestResumePermitsOneHandBackLoopOnly(t *testing.T) {
 		if res, _ := o.Wait(ctx, core.DefaultTenant, run); res.Status != core.RunFailed || res.Usage.ModelCalls != int64(2*(n+1)) {
 			t.Fatalf("after %d resumes: %+v", n, res)
 		}
-		if err := o.Resume(ctx, core.DefaultTenant, run, core.DefaultPrincipal); err != nil {
+		if err := o.Resume(ctx, core.DefaultTenant, run, core.DefaultPrincipal, core.Limits{}); err != nil {
 			t.Fatal(err)
 		}
 	}

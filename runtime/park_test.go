@@ -145,7 +145,7 @@ func TestParkingDoesNotGiveARunMoreTime(t *testing.T) {
 	if res, _ := o.Wait(ctx, core.DefaultTenant, run); res.Status != core.RunTimedOut || res.Usage.Runtime < 100*time.Millisecond || res.Usage.Runtime > 160*time.Millisecond {
 		t.Fatalf("%+v", res)
 	}
-	if err := o.Resume(ctx, core.DefaultTenant, run, core.DefaultPrincipal); err != nil {
+	if err := o.Resume(ctx, core.DefaultTenant, run, core.DefaultPrincipal, core.Limits{}); err != nil {
 		t.Fatal(err)
 	}
 	for r, _ := s.GetRun(ctx, core.DefaultTenant, run); r.Status == core.RunTimedOut; r, _ = s.GetRun(ctx, core.DefaultTenant, run) {

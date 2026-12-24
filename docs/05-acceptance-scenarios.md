@@ -108,8 +108,9 @@
 
 ## Budget and Safety
 
-1. Stop a run when token budget is exhausted.
-2. Stop a run when sub-agent budget is exhausted.
+1. Pause a run whose model-call, tool-call, sub-agent, token or cost budget is spent, and go on where it
+   stopped once a person raises the limit (`TestRunPausesAtASpentBudgetAndGoesOnWithMore`).
+2. Never raise a limit past the server's maximum (`TestResumeRaisesLimitsUpToTheServersMaximum`).
 3. Pause or fail a run after repeated identical tool calls (`TestLoopDetectorTripsOnRepeats`,
    `TestLoopPausesRun`), or ask whether it may carry on (`TestLoopAsksForApproval`).
 4. Pause or fail a run after repeated near-identical messages (`TestNearIdenticalRepliesFailTheRun`),

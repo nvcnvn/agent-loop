@@ -412,8 +412,8 @@ func TestBudgetExceededStopsRun(t *testing.T) {
 		t.Fatal(err)
 	}
 	res, err := orch.Wait(ctx, core.DefaultTenant, runID)
-	if err == nil {
-		t.Fatalf("expected budget-exceeded failure, got %s", res.Status)
+	if err == nil || res.Status != core.RunPaused {
+		t.Fatalf("the run went on: %s", res.Status)
 	}
 	if !strings.Contains(err.Error(), "tool calls") {
 		t.Fatalf("expected tool-call budget message, got %v", err)

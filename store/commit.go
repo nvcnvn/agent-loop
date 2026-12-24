@@ -32,6 +32,7 @@ type RunUpdate struct {
 	Status core.RunStatus
 	Reason string
 	Usage  *core.Usage
+	Limits *core.Limits
 	Output json.RawMessage
 	// Release ends the claim. No process claims the run again before WakeAt,
 	// unless one of its approvals is resolved or its cancellation is requested.
