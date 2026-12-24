@@ -95,9 +95,9 @@ func (o *Orchestrator) commitAnyway(ctx context.Context, c store.Change) ([]core
 // is for a shutdown, no process tries again until a Lease passed.
 func (o *Orchestrator) giveUp(ctx context.Context, claim store.Claim) {
 	update := store.RunUpdate{Release: true}
-	if !errors.Is(context.Cause(ctx), errShutdown) {
+	stopping := errors.Is(context.Cause(ctx), errShutdown)
+	if !stopping {
 		update.WakeAt = time.Now().Add(o.Lease)
-		time.AfterFunc(o.Lease, func() { o.claimMore() })
 	}
 	ctx, cancel := o.writeTimeout(context.WithoutCancel(ctx))
 	defer cancel()
@@ -105,6 +105,20 @@ func (o *Orchestrator) giveUp(ctx context.Context, claim store.Claim) {
 	if !errors.Is(err, store.ErrClaimLost) {
 		o.logErr(ctx, "release run", err, "run_id", claim.RunID)
 	}
+	if stopping {
+		return
+	}
+	if err != nil && !errors.Is(err, store.ErrClaimLost) { // the store may still say that the run is this process's, to be taken back at once
+		o.mu.Lock()
+		o.unreleased[claim.RunID] = true
+		o.mu.Unlock()
+	}
+	time.AfterFunc(o.Lease, func() {
+		o.mu.Lock()
+		delete(o.unreleased, claim.RunID)
+		o.mu.Unlock()
+		o.claimMore()
+	})
 }
 
 var orchestrators atomic.Int64

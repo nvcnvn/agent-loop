@@ -6,6 +6,7 @@ import (
 	"errors"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -454,5 +455,52 @@ func (s *slowProvider) Chat(ctx context.Context, _ model.ChatRequest) (model.Cha
 		return model.ChatResponse{}, ctx.Err()
 	case <-time.After(s.delay):
 		return model.ChatResponse{Message: model.Message{Role: model.RoleAssistant, Content: "slow"}}, nil
+	}
+}
+
+// readOnly is a store that still hands out runs but takes no other writes.
+type readOnly struct {
+	store.Store
+	broken atomic.Bool
+	claims atomic.Int32
+}
+
+func (s *readOnly) NextRun(ctx context.Context, w store.Worker) (store.Claim, error) {
+	c, err := s.Store.NextRun(ctx, w)
+	if err == nil {
+		s.claims.Add(1)
+	}
+	return c, err
+}
+
+func (s *readOnly) Commit(ctx context.Context, c store.Change) ([]core.Event, error) {
+	if s.broken.Load() {
+		return nil, errors.New("no space left on device")
+	}
+	return s.Store.Commit(ctx, c)
+}
+
+func TestRunThatCannotBeReleasedIsNotClaimedInALoop(t *testing.T) {
+	ctx, cancel := waitCtx()
+	defer cancel()
+	s := &readOnly{Store: store.NewMemStore()}
+	run, err := s.CreateRun(ctx, store.Run{TenantID: core.DefaultTenant, SessionID: newSession(t, s), Status: core.RunQueued, Limits: core.Limits{}.Defaults(),
+		Workflow: json.RawMessage(`{"stages":[{"name":"s","agents":[{"name":"a","prompt":"x"}]}]}`), Agents: json.RawMessage(`{"a":{"name":"a","model":"m","max_tool_loops":4}}`)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.broken.Store(true)
+	o := oneAgent(t, s, "o", func(model.ChatRequest) model.ChatResponse { return answer("done") }, newEffects())
+	o.Lease = 100 * time.Millisecond
+	serving, stop := context.WithCancel(ctx)
+	defer stop()
+	go o.Serve(serving)
+	time.Sleep(10 * o.Lease)
+	if n := s.claims.Load(); n < 2 || n > 25 {
+		t.Errorf("claimed %d times in 10 leases", n)
+	}
+	s.broken.Store(false)
+	if res, err := o.Wait(ctx, core.DefaultTenant, run); err != nil || res.Outputs["s"] != "done" {
+		t.Fatalf("%+v %v", res, err)
 	}
 }

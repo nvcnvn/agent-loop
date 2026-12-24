@@ -94,6 +94,9 @@ func (o *Orchestrator) claimRuns(ctx context.Context) ([]*claimed, error) {
 		for id := range o.runs {
 			w.Executing = append(w.Executing, id)
 		}
+		for id := range o.unreleased {
+			w.Executing = append(w.Executing, id)
+		}
 		o.mu.Unlock()
 		asking, cancel := o.writeTimeout(ctx)
 		claim, err := o.Store.NextRun(asking, w)

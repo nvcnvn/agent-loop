@@ -136,16 +136,18 @@ type Orchestrator struct {
 	// ToolRetry retries a call of an idempotent tool that failed with tool.ErrTransient or timed out.
 	ToolRetry RetryPolicy
 
-	mu       sync.Mutex
-	runs     map[core.RunID]*runState
-	inflight int            // slots taken
-	admitted sync.WaitGroup // counts the same, for Shutdown
-	serving  int            // Serve calls going on
-	closing  bool
-	base     context.Context // parent of every run context; Shutdown cancels it
-	stopRuns context.CancelCauseFunc
-	sems     policy.Semaphores
-	deltas   deltaHub
+	mu   sync.Mutex
+	runs map[core.RunID]*runState
+	// unreleased are runs whose release the store did not take, which this process leaves alone for a Lease.
+	unreleased map[core.RunID]bool
+	inflight   int            // slots taken
+	admitted   sync.WaitGroup // counts the same, for Shutdown
+	serving    int            // Serve calls going on
+	closing    bool
+	base       context.Context // parent of every run context; Shutdown cancels it
+	stopRuns   context.CancelCauseFunc
+	sems       policy.Semaphores
+	deltas     deltaHub
 	// replay is what a re-execution follows.
 	replay *replay
 	// skipApprovals runs tool calls and passes the cost threshold without
@@ -227,7 +229,8 @@ func NewOrchestrator(s store.Store, reg *tool.Registry, agents []Agent) *Orchest
 			MaxPromptTokens:     4_000_000,
 			MaxCompletionTokens: 1_000_000,
 		},
-		runs: map[core.RunID]*runState{},
+		runs:       map[core.RunID]*runState{},
+		unreleased: map[core.RunID]bool{},
 	}
 	o.base, o.stopRuns = context.WithCancelCause(context.Background())
 	o.Metrics.Gauge("agentloop_runs_queued", func() float64 { return float64(o.QueuedRuns()) })
