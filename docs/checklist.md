@@ -1,15 +1,15 @@
 # Improvement Checklist
 
-What to improve next in how agents are orchestrated, from comparing this framework with similar
-projects (December 2026) and testing its behaviour against theirs. Finished items are deleted from
-this list. An item is worth doing only if it keeps the core values: **simple**, **Go for
-concurrency**, **PostgreSQL for everything it can do**.
+What to improve in how agents are orchestrated, from comparing this framework with similar projects
+(December 2026) and testing its behaviour against theirs. Nothing is planned now: what is left waits
+for evidence that someone needs it. Finished items are deleted. An item is worth doing only if it
+keeps the core values: **simple**, **Go for concurrency**, **PostgreSQL for everything it can do**.
 
 ## What the comparison shows
 
 The shape is right. Agents called as tools (`delegate`), a small stage graph stored as data, an
 append-only event log and leases in Postgres are where other projects arrived after trying more
-complicated designs. The gap is in how someone knows that it works.
+complicated designs.
 
 | Project | What it teaches |
 | --- | --- |
@@ -21,17 +21,6 @@ complicated designs. The gap is in how someone knows that it works.
 | [Anthropic's research system](https://www.anthropic.com/engineering/multi-agent-research-system), [Claude Managed Agents](https://platform.claude.com/docs/en/managed-agents/budgets) | A lead that blocks on its sub-agents is the bottleneck and cannot steer them. A spent budget pauses the run, and raising it continues. |
 | [Genkit Go](https://github.com/firebase/genkit), [ADK Go](https://github.com/google/adk-go), [Eino](https://github.com/cloudwego/eino) | A tool is a typed Go function whose schema comes from its types. Eino now marks [agent transfer, workflow agents and the supervisor](https://www.cloudwego.io/docs/eino/release_notes_and_migration/eino_v0.9._agentic-runtime/eino_v0.9_migration_notes/) "not recommended". |
 | [Scaling Agent Systems](https://arxiv.org/abs/2512.08296) | Several agents did up to 81% better than one on work that splits, and up to 70% worse on sequential work. Measure before adding agents. |
-
-## Checklist
-
-*Tested* means a throwaway test showed the behaviour; *read* means it was found in the code. Sizes:
-S under a day of a person's work, M a few days, L a week or more.
-
-### Know that it works
-
-- [ ] A small `eval` command (M). Run recorded cases several times against a live model, check the end
-  state in code, and report success, tokens, cost and time for two configurations side by side, one of
-  them a single agent. Whether to add agents then becomes a measurement.
 
 ## Waiting for evidence
 

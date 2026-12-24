@@ -23,6 +23,7 @@ api: core model observe policy runtime store tool tool/memory
 scenario:
 cmd/agent-loop: *
 cmd/example-workflow: *
+cmd/eval: core
 cmd/hello: *
 '
 module=$(go list -m)

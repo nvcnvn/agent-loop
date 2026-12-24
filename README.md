@@ -81,6 +81,7 @@ is started the same way.
 | OpenTelemetry traces of runs, stages, tasks (including delegated ones), model calls, tool calls and approval waits | [runtime/orchestrator.go](runtime/orchestrator.go) |
 | HTTP server example: JSON logs (`log/slog`) to stdout, a run queue and leases so several replicas share one database and its work (`-owner`), graceful shutdown that hands runs over between steps on SIGINT/SIGTERM (`-shutdown-timeout`) | [cmd/agent-loop/main.go](cmd/agent-loop/main.go) |
 | Programmatic example: planner -> parallel researchers -> synthesizer + replay | [cmd/example-workflow/main.go](cmd/example-workflow/main.go) |
+| Comparison of workflow templates on the same cases: how often each is right, and its tokens, cost and time | [cmd/eval/main.go](cmd/eval/main.go) |
 
 Both the in-memory store and the PostgreSQL driver implement
 the aggregate `store.Store` interface, so `runtime` and `api` are
@@ -274,6 +275,41 @@ AGENT_LOOP_REST_URL='http://localhost:8080' \
 AGENT_LOOP_REST_TIMEOUT=900 \
 go test -tags=rest -count=1 ./api
 ```
+
+## Compare workflows
+
+Several agents do better than one on some work and worse on other work, at a higher price. `cmd/eval`
+measures it: it runs the same cases on several templates of a running server, several times each since
+a model does not answer the same way twice, and lets commands of yours check the ended runs.
+
+```sh
+cat > cases.json <<'JSON'
+[{"name": "sky", "input": {"question": "Why is the sky blue?"},
+  "check": ["jq", "-e", ".output.answer | test(\"scatter\"; \"i\")"]}]
+JSON
+go run ./cmd/eval -templates research,single -n 5 cases.json
+```
+
+It prints, for example:
+
+```
+                     research   single
+right                5/5        4/5
+  sky                5/5        4/5
+tokens per run       9120       1830
+cost units per run   41         8
+time per run         21.4s      6.2s
+
+sky on single, run 01a2…: check: false
+```
+
+A check gets the run as `GET /v1/runs/{id}` returns it on its standard input, and exits with 0 if
+the run did what it should; it may as well look at what the run changed elsewhere. A run that fails,
+takes longer than `-timeout` or stops for a person counts as wrong, and so does one whose check
+takes that long. If the server is busy or restarting, `eval` waits for it; if it is stopped, it
+cancels its runs and reports on those that were over. Make one template a single agent with the same
+tools, and give it the same `input`. The API key is read from `AGENT_LOOP_API_KEY`. The runs call
+the live models and tools of the server, so they cost money and have their side effects.
 
 ## Continuous integration
 
