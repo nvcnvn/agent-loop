@@ -539,6 +539,9 @@ func TestInvalidWorkflowsAreRejected(t *testing.T) {
 		"quorum without count": {{Name: "s", Kind: runtime.StageParallel, FailurePolicy: runtime.Quorum, Agents: step}},
 		"quorum above agents":  {{Name: "s", Kind: runtime.StageParallel, FailurePolicy: runtime.Quorum, Quorum: 2, Agents: step}},
 		"count without quorum": {{Name: "s", Kind: runtime.StageParallel, Quorum: 1, Agents: step}},
+		"undecided value":      {{Name: "s", DecideOn: "verdict", StopWhen: "x", OutputSchema: json.RawMessage(`{"type":"object"}`), Agents: step}},
+		"parallel decision":    {{Name: "s", Kind: runtime.StageParallel, DecideOn: "verdict", StopWhen: "x", OutputSchema: json.RawMessage(`{"required":["verdict"]}`), Agents: step}},
+		"nothing to decide":    {{Name: "s", DecideOn: "verdict", OutputSchema: json.RawMessage(`{"required":["verdict"]}`), Agents: step}},
 		"sequential quorum":    {{Name: "s", FailurePolicy: runtime.Quorum, Quorum: 1, Agents: step}},
 	} {
 		if _, err := orch.StartRun(context.Background(), runtime.StartRunInput{SessionID: sid, Workflow: runtime.Workflow{Stages: stages}}); err == nil {

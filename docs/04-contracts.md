@@ -262,6 +262,7 @@ nanoseconds, as in `limits`.
 | `retry` | `max_attempts`, counting the first, and `backoff` before the first retry, doubled for each later one. A failed agent task is retried unless the run was canceled, paused or hit its deadline, or the task exhausted a budget, was refused by policy (`policy_denied`), needed a capability its model lacks, or hit a loop. Each attempt is a task and counts as a sub-agent. |
 | `hand_back` | When the stage output matches the regexp `when`, the stage `to` (this stage or one it depends on, directly or not) and every stage depending on it run again, after running stages finish. One hand-back more than `max_times` (default 3) fails the run. |
 | `stop_when` | Regexp. When the stage output matches it, no further stage starts, and the run succeeds once running stages finish. |
+| `decide_on` | A value of the stage's JSON answer, such as `"verdict"`, that `hand_back.when` and `stop_when` are matched with instead of the whole output. `output_schema` must require it. Not for parallel stages. |
 | `output_schema` | JSON Schema every answer in the stage must satisfy. It is sent to the provider as the response schema. An answer that does not match goes back to the model with the validation error and counts toward the agent's `max_tool_loops`. |
 | `approve_start`, `approve_output` | Ask for approval before the stage starts, or for its output. Any decision other than `approved` fails the run. Approving the last stage's output approves the final output. |
 

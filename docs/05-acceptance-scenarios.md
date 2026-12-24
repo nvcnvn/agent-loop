@@ -32,6 +32,8 @@
 1. Execute `requirements -> code -> review -> test` as sequential tasks.
 2. Force review failure and verify the workflow hands back to the code task.
 3. Enforce max retry count and fail with a diagnostic reason.
+4. Hand back or stop on one value of a stage's JSON answer, whatever else the answer says
+   (`TestStageDecidesOnOneValueOfItsAnswer`, `TestStageStopsOnOneValueOfItsAnswer`).
 
 ## Concurrent Sub-Agent Workflow
 

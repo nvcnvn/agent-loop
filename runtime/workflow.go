@@ -91,6 +91,9 @@ type Stage struct {
 	Timeout   time.Duration `json:"timeout,omitempty"`
 	Retry     RetryPolicy   `json:"retry,omitzero"`
 	HandBack  *HandBack     `json:"hand_back,omitempty"`
+	// DecideOn names the top-level value of the stage's JSON answer that
+	// HandBack.When and StopWhen are matched with, instead of the whole answer.
+	DecideOn string `json:"decide_on,omitempty"`
 	// StopWhen is a regexp; when the stage output matches it, no further stage starts and the run succeeds.
 	StopWhen string `json:"stop_when,omitempty"`
 	// OutputSchema is a JSON Schema each agent's answer in the stage must satisfy.
@@ -212,6 +215,18 @@ func compileWorkflow(wf Workflow, agents map[string]Agent) (*plan, error) {
 		if len(s.OutputSchema) > 0 {
 			if p.output[i], err = tool.CompileSchema(s.OutputSchema); err != nil {
 				return nil, bad("output_schema: %v", err)
+			}
+		}
+		if s.DecideOn != "" {
+			var schema struct{ Required []string }
+			_ = json.Unmarshal(s.OutputSchema, &schema)
+			switch {
+			case !slices.Contains(schema.Required, s.DecideOn):
+				return nil, bad("decide_on %q must be listed in the \"required\" of its output_schema", s.DecideOn)
+			case s.Kind == StageParallel:
+				return nil, bad("decide_on needs one answer, and a parallel stage has several")
+			case s.HandBack == nil && s.StopWhen == "":
+				return nil, bad("decide_on needs hand_back or stop_when")
 			}
 		}
 	}
@@ -409,7 +424,7 @@ func (o *Orchestrator) runStages(ctx context.Context, runID core.RunID, in Start
 				vars[stage.Name+"."+a.Name] = v
 			}
 		}
-		if re := p.handWhen[r.i]; re != nil && re.MatchString(r.out) {
+		if re := p.handWhen[r.i]; re != nil && re.MatchString(stage.decision(r.out)) {
 			if !r.carryOn {
 				handBacks[r.i]++
 			}
@@ -447,11 +462,26 @@ func (o *Orchestrator) runStages(ctx context.Context, runID core.RunID, in Start
 			continue
 		}
 		state[r.i] = done
-		if re := p.stopWhen[r.i]; re != nil && re.MatchString(r.out) {
+		if re := p.stopWhen[r.i]; re != nil && re.MatchString(stage.decision(r.out)) {
 			o.systemEvent(ctx, in.scope(runID, ""), map[string]any{"event": "workflow_stopped", "stage": stage.Name})
 			stopped = true
 		}
 	}
+}
+
+// decision returns what hand_back.when and stop_when are matched with: the
+// output, or the text of its DecideOn value, which for anything but a string is its JSON.
+func (s Stage) decision(out string) string {
+	if s.DecideOn == "" {
+		return out
+	}
+	var fields map[string]json.RawMessage
+	_ = json.Unmarshal([]byte(out), &fields)
+	var text string
+	if json.Unmarshal(fields[s.DecideOn], &text) == nil {
+		return text
+	}
+	return string(fields[s.DecideOn])
 }
 
 // The gates of a stage.

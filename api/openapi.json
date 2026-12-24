@@ -917,6 +917,7 @@
             "type": "object", "required": ["when", "to"],
             "properties": {"when": {"type": "string"}, "to": {"type": "string"}, "max_times": {"type": "integer"}}
           },
+          "decide_on": {"type": "string"},
           "stop_when": {"type": "string"},
           "output_schema": {"type": "object"},
           "approve_start": {"type": "boolean"},

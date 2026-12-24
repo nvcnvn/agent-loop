@@ -39,8 +39,6 @@ days, L a week or more.
   message, and a parked parent gives up its slot.
 - [ ] Pause at a spent budget instead of failing (M, read). Use the existing `paused` status, record why
   it stopped, and let a resume raise the limits up to the server's maximum.
-- [ ] Decide hand-backs on a field, not a regexp (S, read). "REJECTED" at the start of free text is
-  fragile. Let `hand_back` and `stop_when` test a value of the stage's JSON output.
 - [ ] Say what a second run in a busy session does (S, read). Today both run at once and neither sees
   the other. Add `on_active`: `parallel` (as now, the default), `enqueue`, `reject` or `interrupt`.
 
