@@ -505,7 +505,7 @@ Two kinds of replay use them:
 - **Re-execution** (`Orchestrator.ReExecute`, `POST /v1/runs/{rid}/reexecute`) runs the run again
   through the current runtime, once it has ended or paused, as a child run (`parent_run_id`) in a new session that holds the
   history the original saw. Every model call is answered with the response recorded for an
-  identical request, and every tool call with the result recorded for the same tool and input, in
+  identical request of the same agent, and every tool call with the result recorded for the same tool and input, in
   recorded order, with its recorded cost; approvals are not asked again, since their outcome is in
   the recorded result, and a call whose error failed its task (`fatal`) fails the copy's alike.
   The copy ends like the original unless the runtime now builds different requests or treats the

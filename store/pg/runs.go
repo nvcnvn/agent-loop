@@ -35,7 +35,7 @@ func (s *Store) insertRun(ctx context.Context, tx pgx.Tx, r store.Run) error {
 		                  limits, usage_totals, failure_reason, idempotency_key,
 		                  workflow, agents, input, output, queued_at, started_at, ended_at, started_by, updated_at,
 		                  owner, lease_until, lease_token, workflow_name, in_turn)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,coalesce($14, now()),$15,$16,$17, now(),
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,coalesce($14, clock_timestamp()),$15,$16,$17, now(),
 		        $18, CASE WHEN $18::text IS NULL THEN NULL ELSE now() + make_interval(secs => $19) END,
 		        CASE WHEN $18::text IS NULL THEN 0 ELSE $20::bigint END, $21, $22)`,
 		string(r.ID), string(r.TenantID), string(r.SessionID), nullableUUID(string(r.ParentRunID)),
@@ -99,8 +99,8 @@ func (s *Store) updateRun(ctx context.Context, tx pgx.Tx, c store.Change) error 
 		UPDATE runs SET
 			status=CASE WHEN $2='' THEN status ELSE $2 END,
 			failure_reason=CASE WHEN $2='' THEN failure_reason ELSE $3 END,
-			started_at=CASE WHEN $2='running' THEN coalesce(started_at, now()) ELSE started_at END,
-			ended_at=CASE WHEN $2='' THEN ended_at WHEN $4 THEN now() END,
+			started_at=CASE WHEN $2='running' THEN coalesce(started_at, clock_timestamp()) ELSE started_at END,
+			ended_at=CASE WHEN $2='' THEN ended_at WHEN $4 THEN clock_timestamp() END,
 			usage_totals=coalesce($5::jsonb, usage_totals),
 			output=coalesce($6::json, output),
 			stalls=CASE WHEN $7 THEN 0 WHEN $2='running' THEN stalls + 1 ELSE stalls END,

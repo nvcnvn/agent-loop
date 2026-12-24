@@ -80,6 +80,17 @@ func (o *Orchestrator) writeTimeout(ctx context.Context) (context.Context, conte
 	return context.WithTimeout(ctx, max(o.Lease, time.Second))
 }
 
+// commitAnyway stores c even when whoever asks goes away meanwhile, so that its
+// error says that nothing was stored, unless the store cannot tell.
+func (o *Orchestrator) commitAnyway(ctx context.Context, c store.Change) ([]core.Event, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	ctx, cancel := o.writeTimeout(context.WithoutCancel(ctx))
+	defer cancel()
+	return o.Store.Commit(ctx, c)
+}
+
 // giveUp releases a run this process claimed and cannot execute. Unless that
 // is for a shutdown, no process tries again until a Lease passed.
 func (o *Orchestrator) giveUp(ctx context.Context, claim store.Claim) {

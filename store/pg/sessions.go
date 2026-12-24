@@ -164,7 +164,7 @@ func (s *Store) AddMessage(ctx context.Context, m store.MessageProjection) error
 func (s *Store) insertMessage(ctx context.Context, tx pgx.Tx, m store.MessageProjection) error {
 	_, err := tx.Exec(ctx, `
 		INSERT INTO messages (message_id, session_id, run_id, event_id, role, visibility, content, created_at, for_run_id)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,coalesce($8, now()),$9)`,
+		VALUES ($1,$2,$3,$4,$5,$6,$7,coalesce($8, clock_timestamp()),$9)`,
 		uuidOrNew(m.ID), string(m.SessionID), nullableUUID(string(m.RunID)), nullableUUID(string(m.EventID)),
 		m.Role, string(m.Visibility), s.Sealer.text("messages.content", cleanText(m.Content)), nullableTime(m.CreatedAt), nullableUUID(string(m.For)),
 	)

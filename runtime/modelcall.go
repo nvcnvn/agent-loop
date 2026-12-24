@@ -82,6 +82,11 @@ func withoutRaw(r model.ChatResponse) model.ChatResponse {
 
 // chat streams the reply to delta subscribers when the provider can stream.
 func (o *Orchestrator) chat(ctx context.Context, agent Agent, req model.ChatRequest, d Delta) (model.ChatResponse, error) {
+	if o.replayModels != nil {
+		if r := o.replayModels[agent.Name]; r != nil {
+			return r.Chat(ctx, req)
+		}
+	}
 	s, ok := agent.Provider.(model.Streamer)
 	if !ok {
 		return agent.Provider.Chat(ctx, req)

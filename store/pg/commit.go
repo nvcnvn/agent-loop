@@ -20,6 +20,11 @@ func (s *Store) Commit(ctx context.Context, c store.Change) ([]core.Event, error
 	if err := lockSessions(ctx, tx, sessionsOf(c)); err != nil {
 		return nil, err
 	}
+	if c.Create != nil || len(c.Messages) > 0 || c.Run.Status != "" {
+		if err := takeTurn(ctx, tx, sessionsOf(c), c.RunID); err != nil {
+			return nil, err
+		}
+	}
 	if c.WhenIdle {
 		if err := sessionIsIdle(ctx, tx, c.Create.SessionID); err != nil {
 			return nil, err
@@ -86,12 +91,18 @@ func (s *Store) Commit(ctx context.Context, c store.Change) ([]core.Event, error
 	return out, mapErr(tx.Commit(ctx))
 }
 
+// takeTurn lets one change of a session's messages and run states at a time go on, so that
+// their clock_timestamp()s are in the order in which readers begin to see them.
+func takeTurn(ctx context.Context, tx pgx.Tx, sessions []string, run core.RunID) error {
+	_, err := tx.Exec(ctx, `
+		SELECT 1 FROM sessions WHERE session_id = ANY($1::uuid[]) OR session_id = (SELECT session_id FROM runs WHERE run_id=$2)
+		ORDER BY session_id FOR NO KEY UPDATE`, sessions, nullableUUID(string(run)))
+	return mapErr(err)
+}
+
 // sessionIsIdle fails with core.ErrConflict while a run of the session is
-// unfinished and not paused. The lock lets one change that asks this at a time go on.
+// unfinished and not paused. The caller has the session's turn.
 func sessionIsIdle(ctx context.Context, tx pgx.Tx, session core.SessionID) error {
-	if _, err := tx.Exec(ctx, `SELECT 1 FROM sessions WHERE session_id=$1 FOR NO KEY UPDATE`, string(session)); err != nil {
-		return mapErr(err)
-	}
 	var busy bool
 	if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT 1 FROM runs WHERE session_id=$1 AND `+unfinished+`)`, string(session)).Scan(&busy); err != nil {
 		return mapErr(err)

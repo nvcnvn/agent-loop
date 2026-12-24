@@ -20,6 +20,14 @@ type hookStore struct {
 	commit func(context.Context, store.Change) error
 	next   func(context.Context) error
 	tasks  func(context.Context, core.RunID) error
+	runs   func()
+}
+
+func (h *hookStore) ListRuns(ctx context.Context, tenant core.TenantID, session core.SessionID) ([]store.Run, error) {
+	if h.runs != nil {
+		h.runs()
+	}
+	return h.Store.ListRuns(ctx, tenant, session)
 }
 
 func (h *hookStore) Commit(ctx context.Context, c store.Change) ([]core.Event, error) {

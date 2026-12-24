@@ -331,12 +331,11 @@ function handleSSEEvent(type, event) {
   const status = data?.payload?.status || data?.payload?.Status;
   if (type === "run_state_changed" && status) {
     setStreamStatus(status);
+    els.resumeRun.hidden = status !== "paused";
   }
   if (type === "run_state_changed" && status === "paused") {
     setAgentStatus("Paused", data.payload.failure_reason || "waiting for a person to resume it");
-    els.resumeRun.hidden = false;
     loadRuns().catch(showError);
-    closeStream();
   }
   if (type === "run_state_changed" && ["succeeded", "failed", "canceled", "timed_out"].includes(status)) {
     setStreamStatus(status);

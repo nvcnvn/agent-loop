@@ -19,10 +19,10 @@ type heard struct {
 	next    string // in a re-execution, the conversation of the model call that comes next
 }
 
-// hear returns what people wrote to the run after h, for an agent whose conversation is messages.
-func (o *Orchestrator) hear(ctx context.Context, at scope, messages []model.Message, h heard) (heard, error) {
+// hear returns what people wrote to the run after h, for agent, whose conversation is messages.
+func (o *Orchestrator) hear(ctx context.Context, at scope, agent string, messages []model.Message, h heard) (heard, error) {
 	if o.replayWords != nil {
-		return o.replayWords.hear(messages, h), nil
+		return o.replayWords.hear(agent, messages, h), nil
 	}
 	events, err := o.Store.ListRunEvents(ctx, at.tenant, at.run, h.through, 0, core.EvHumanMessage)
 	if err != nil {
@@ -44,13 +44,13 @@ func (h *heard) add(ev core.Event) {
 type wordsReplay struct {
 	said     []core.Event // the messages people wrote to the original
 	mu       sync.Mutex
-	answered map[string]int // how many of its model calls with a conversation got a reply, less those made again
+	answered map[string]int // how many model calls of an agent with a conversation got a reply, less those made again
 }
 
-func (r *wordsReplay) hear(messages []model.Message, h heard) heard {
+func (r *wordsReplay) hear(agent string, messages []model.Message, h heard) heard {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if h.next == conversationKey(messages) {
+	if h.next == conversationKey(agent, messages) {
 		return h
 	}
 	with := h
@@ -61,7 +61,7 @@ func (r *wordsReplay) hear(messages []model.Message, h heard) heard {
 			}
 			with.add(r.said[i])
 		}
-		if conversation := conversationKey(append(slices.Clone(messages), with.turns...)); r.answered[conversation] > 0 {
+		if conversation := conversationKey(agent, append(slices.Clone(messages), with.turns...)); r.answered[conversation] > 0 {
 			r.answered[conversation]--
 			with.next = conversation
 			return with
@@ -70,4 +70,6 @@ func (r *wordsReplay) hear(messages []model.Message, h heard) heard {
 	return h
 }
 
-func conversationKey(messages []model.Message) string { return string(mustJSON(messages)) }
+func conversationKey(agent string, messages []model.Message) string {
+	return agent + "\x00" + string(mustJSON(messages))
+}

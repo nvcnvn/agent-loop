@@ -48,9 +48,11 @@ func (o *Orchestrator) interrupt(ctx context.Context, run store.Run) {
 	ctx = context.WithoutCancel(ctx) // whoever started the run may not wait for this
 	runs, err := o.Store.ListRuns(ctx, run.TenantID, run.SessionID)
 	o.logErr(ctx, "interrupt the session's other runs", err, "run_id", run.ID)
-	if i := slices.IndexFunc(runs, func(r store.Run) bool { return r.ID == run.ID }); i >= 0 {
-		run = runs[i]
+	i := slices.IndexFunc(runs, func(r store.Run) bool { return r.ID == run.ID })
+	if i < 0 || runs[i].Status != core.RunQueued { // its turn has come, so what goes on now is newer
+		return
 	}
+	run = runs[i]
 	for _, r := range runs {
 		behind := r.Status == core.RunQueued && cmp.Or(r.QueuedAt.Compare(run.QueuedAt), cmp.Compare(r.ID, run.ID)) >= 0
 		if !r.Active() || behind || r.ID == run.ID {

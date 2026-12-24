@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -177,6 +178,92 @@ func TestInterruptCancelsWhateverItWaitsFor(t *testing.T) {
 	for _, r := range runs {
 		if stopped := r.CancelRequested || r.Status == core.RunCanceled; stopped == (r.ID == posted.RunID) {
 			t.Errorf("run %s is %s, canceling: %v", r.ID, r.Status, r.CancelRequested)
+		}
+	}
+}
+
+// The first message is slow to look for what it interrupts: by then the second one has interrupted it.
+func TestLateInterruptLeavesTheNewerRunAlone(t *testing.T) {
+	ctx, cancel := waitCtx()
+	defer cancel()
+	s, goOn := store.NewMemStore(), make(chan struct{})
+	sid := newSession(t, s)
+	interrupting := func(words string) runtime.HumanMessage {
+		m := wrote(sid, words)
+		m.Run = &runtime.StartRunInput{Workflow: prompted("do"), OnActive: runtime.OnActiveInterrupt}
+		return m
+	}
+	o := oneAgent(t, s, "o", nil, newEffects())
+	o.Agents["a"] = runtime.Agent{Name: "a", Model: "m", MaxToolLoops: 1, Provider: gateProvider(goOn)}
+	var once sync.Once
+	var newer core.RunID
+	claimsNothing := func(context.Context) error { return core.ErrNotFound }
+	slow := oneAgent(t, &hookStore{Store: s, next: claimsNothing, runs: func() {
+		once.Do(func() {
+			posted, err := o.PostMessage(ctx, interrupting("second"))
+			if err != nil {
+				t.Error(err)
+			}
+			newer = posted.RunID
+			for run := (store.Run{}); run.Status != core.RunRunning && ctx.Err() == nil; run, _ = s.GetRun(ctx, core.DefaultTenant, newer) {
+				time.Sleep(time.Millisecond)
+			}
+		})
+	}}, "slow", nil, newEffects())
+	slow.Agents = o.Agents
+	posted, err := slow.PostMessage(ctx, interrupting("first"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if run, err := s.GetRun(ctx, core.DefaultTenant, newer); err != nil || run.CancelRequested {
+		t.Errorf("the last message's run is canceled: %v", err)
+	}
+	close(goOn)
+	if res, _ := o.Wait(ctx, core.DefaultTenant, posted.RunID); res.Status != core.RunCanceled {
+		t.Errorf("the first message's run: %+v", res)
+	}
+	if res, _ := o.Wait(ctx, core.DefaultTenant, newer); res.Status != core.RunSucceeded {
+		t.Fatalf("the last message's run: %+v", res)
+	}
+}
+
+func TestSameKeyIsReplayedThoughItsOwnRunIsActive(t *testing.T) {
+	ctx, cancel := waitCtx()
+	defer cancel()
+	s, goOn := store.NewMemStore(), make(chan struct{})
+	defer close(goOn)
+	reply := func(model.ChatRequest) model.ChatResponse { <-goOn; return answer("x") }
+	m := wrote(newSession(t, s), "m")
+	m.Run = &runtime.StartRunInput{Workflow: prompted("x"), OnActive: runtime.OnActiveReject, IdempotencyKey: "k"}
+	first := oneAgent(t, s, "o", reply, newEffects())
+	var once sync.Once
+	var started runtime.PostedMessage
+	again, err := oneAgent(t, &hookStore{Store: s, runs: func() {
+		once.Do(func() { started, _ = first.PostMessage(ctx, m) })
+	}}, "again", reply, newEffects()).PostMessage(ctx, m)
+	if err != nil || !again.Replayed || started.RunID == "" || again.RunID != started.RunID {
+		t.Fatalf("%+v, then %+v %v", started, again, err)
+	}
+}
+
+func TestMessageIsStoredThoughWhoeverPostsItGoesAway(t *testing.T) {
+	for _, starts := range []bool{false, true} {
+		s := store.NewMemStore()
+		ctx, leave := context.WithCancel(t.Context())
+		o := oneAgent(t, &hookStore{Store: s, commit: func(ctx context.Context, c store.Change) error {
+			leave()
+			return ctx.Err()
+		}}, "o", func(model.ChatRequest) model.ChatResponse { return answer("x") }, newEffects())
+		sid := newSession(t, s)
+		m := wrote(sid, "m")
+		if starts {
+			m.Run = &runtime.StartRunInput{Workflow: prompted("x")}
+		}
+		if _, err := o.PostMessage(ctx, m); err != nil {
+			t.Errorf("starting a run: %v: %v", starts, err)
+		}
+		if _, err := o.PostMessage(ctx, m); err == nil {
+			t.Error("a post by somebody who is gone already was stored")
 		}
 	}
 }

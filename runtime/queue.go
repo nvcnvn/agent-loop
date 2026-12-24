@@ -70,7 +70,7 @@ func (o *Orchestrator) addToQueue(ctx context.Context, change store.Change) ([]c
 			return nil, fmt.Errorf("%w: %d runs queued", core.ErrOverloaded, waiting)
 		}
 	}
-	return o.Store.Commit(ctx, change)
+	return o.commitAnyway(ctx, change)
 }
 
 // claimed is a run this process claimed from the queue.

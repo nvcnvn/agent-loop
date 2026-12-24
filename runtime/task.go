@@ -412,7 +412,7 @@ func (o *Orchestrator) agentLoop(ctx context.Context, runID core.RunID, in Start
 	// hear adds what people wrote to the run meanwhile, after which the agent has all its tool loops again.
 	said := heard{through: read}
 	hear := func() (bool, error) {
-		h, err := o.hear(ctx, at, messages, heard{through: said.through, next: said.next})
+		h, err := o.hear(ctx, at, agent.Name, messages, heard{through: said.through, next: said.next})
 		if said = h; err != nil || len(h.turns) == 0 {
 			return false, err
 		}

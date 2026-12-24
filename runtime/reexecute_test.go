@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"maps"
 	"slices"
 	"strings"
@@ -112,5 +113,33 @@ func TestReExecuteRefusesUnfinishedOrUnrecordedRuns(t *testing.T) {
 	}
 	if _, err := orch.ReExecute(ctx, core.DefaultTenant, runID, core.SystemPrincipal); !errors.Is(err, runtime.ErrNotRecorded) {
 		t.Fatalf("unrecorded: err=%v", err)
+	}
+}
+
+func TestReExecuteTellsAgentsWithTheSamePromptApart(t *testing.T) {
+	ctx, cancel := waitCtx()
+	defer cancel()
+	s := store.NewMemStore()
+	o := oneAgent(t, s, "o", nil, newEffects())
+	w := prompted("write")
+	w.Stages[0].Kind = runtime.StageParallel
+	w.Stages[0].Agents = nil
+	for i := range 6 {
+		name := fmt.Sprint("a", i)
+		o.Agents[name] = runtime.Agent{Name: name, Model: "m", MaxToolLoops: 1, Provider: replyFunc(func(model.ChatRequest) model.ChatResponse { return answer("by " + name) })}
+		w.Stages[0].Agents = append(w.Stages[0].Agents, runtime.AgentStep{Name: name, Prompt: "write"})
+	}
+	run, err := o.StartRun(ctx, runtime.StartRunInput{SessionID: newSession(t, s), Workflow: w})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := o.Wait(ctx, core.DefaultTenant, run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 5 {
+		if again, err := o.ReExecute(ctx, core.DefaultTenant, run, core.DefaultPrincipal); err != nil || again.Outputs["s"] != res.Outputs["s"] {
+			t.Fatalf("%q %v, want %q", again.Outputs["s"], err, res.Outputs["s"])
+		}
 	}
 }

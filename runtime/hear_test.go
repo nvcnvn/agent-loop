@@ -552,3 +552,35 @@ func TestReExecutionOfTwinsThatHearDifferentMessages(t *testing.T) {
 	}
 	reExecutedAlike(ctx, t, o, run)
 }
+
+func TestReExecutionOfAReExecutionHearsTheMessages(t *testing.T) {
+	ctx, cancel := waitCtx()
+	defer cancel()
+	s := store.NewMemStore()
+	sid := newSession(t, s)
+	var o *runtime.Orchestrator
+	var once sync.Once
+	o = oneAgent(t, s, "o", func(req model.ChatRequest) model.ChatResponse {
+		once.Do(func() {
+			if posted, err := o.PostMessage(ctx, wrote(sid, "in blue")); err != nil || posted.Told == "" {
+				t.Error(posted, err)
+			}
+		})
+		return answer(turns(req))
+	}, newEffects())
+	run, err := o.StartRun(ctx, runtime.StartRunInput{SessionID: sid, Workflow: prompted("write")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := o.Wait(ctx, core.DefaultTenant, run)
+	if err != nil || !strings.Contains(res.Outputs["s"], "in blue") {
+		t.Fatalf("%+v %v", res, err)
+	}
+	for range 3 {
+		again, err := o.ReExecute(ctx, core.DefaultTenant, run, core.DefaultPrincipal)
+		if err != nil || again.Outputs["s"] != res.Outputs["s"] {
+			t.Fatalf("%+v %v, want %+v", again, err, res)
+		}
+		run = again.RunID
+	}
+}

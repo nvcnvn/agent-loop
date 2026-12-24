@@ -122,7 +122,7 @@ func (o *Orchestrator) PostMessage(ctx context.Context, m HumanMessage) (PostedM
 			c.RunID, c.Run.WhileUnfinished = posted.Told, true
 			c.Messages[0].For, c.Events[0].RunID = posted.Told, posted.Told
 		}
-		events, err := o.Store.Commit(ctx, c)
+		events, err := o.commitAnyway(ctx, c)
 		if len(runs) > 0 && errors.Is(err, core.ErrConflict) { // answered or ended meanwhile
 			continue
 		}

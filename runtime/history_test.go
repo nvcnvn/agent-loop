@@ -107,9 +107,6 @@ func TestSummaryKeepsWhatWasWrittenToARunMeanwhile(t *testing.T) {
 	id := questions(ctx, t, s, run, 1)[0].ID
 	parked(ctx, t, o)
 	sid := sessionOf(t, s, run)
-	if posted, err := o.PostMessage(ctx, wrote(sid, "never on Fridays")); err != nil || posted.Told != run {
-		t.Fatalf("%+v %v", posted, err)
-	}
 	start := func(prompt string) {
 		run, err := o.StartRun(ctx, runtime.StartRunInput{SessionID: sid, Workflow: prompted(prompt)})
 		if err != nil {
@@ -118,6 +115,12 @@ func TestSummaryKeepsWhatWasWrittenToARunMeanwhile(t *testing.T) {
 		if _, err := o.Wait(ctx, core.DefaultTenant, run); err != nil {
 			t.Fatal(err)
 		}
+	}
+	for range 3 { // so that a summary covers when the run began
+		start("beside")
+	}
+	if posted, err := o.PostMessage(ctx, wrote(sid, "never on Fridays")); err != nil || posted.Told != run {
+		t.Fatalf("%+v %v", posted, err)
 	}
 	start("beside")
 	start("beside")

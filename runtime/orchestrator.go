@@ -49,6 +49,7 @@ type StartRunInput struct {
 
 	history []model.Message
 	parent  core.RunID
+	heard   []core.Event     // what people wrote to the run this one re-executes
 	agents  map[string]Agent // the agents the run's tenant may use
 	prior   *progress        // what earlier executions of the run stored; nil for a new run
 	ran     time.Duration    // of MaxRuntime, by earlier executions
@@ -145,6 +146,8 @@ type Orchestrator struct {
 	deltas   deltaHub
 	// replayTools answers built-in questions during re-execution.
 	replayTools tool.Executor
+	// replayModels answers each agent's model calls during re-execution.
+	replayModels map[string]*model.Replayer
 	// replayWords answers what people wrote to the run during re-execution.
 	replayWords *wordsReplay
 	// skipApprovals runs tool calls and passes the cost threshold without
@@ -299,7 +302,13 @@ func (o *Orchestrator) prepareRun(ctx context.Context, in *StartRunInput) (core.
 		}
 	}
 	in.plan = p
-	return "", o.checkOnActive(ctx, *in)
+	if err := o.checkOnActive(ctx, *in); err != nil {
+		if existing, ferr := o.startedBefore(ctx, *in); existing != "" { // the active run may be this one
+			return existing, ferr
+		}
+		return "", err
+	}
+	return "", nil
 }
 
 // startedBefore returns the run that already used in's idempotency key, if any.
@@ -344,6 +353,11 @@ func (o *Orchestrator) createRun(ctx context.Context, in StartRunInput, change s
 	completeEvent(&queued)
 	change.TenantID, change.RunID, change.Create, change.WhenIdle = in.TenantID, run.ID, &run, in.OnActive == OnActiveReject
 	change.Events = append(change.Events, queued)
+	for _, ev := range in.heard {
+		said := in.scope(run.ID, "").event(ev.Type, ev.Visibility, nil)
+		said.ActorID, said.Payload = ev.ActorID, ev.Payload
+		change.Events = append(change.Events, said)
+	}
 	for i := range change.Messages {
 		change.Messages[i].For = run.ID
 	}

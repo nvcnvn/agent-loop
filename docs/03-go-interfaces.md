@@ -165,8 +165,9 @@ type Orchestrator interface {
     // PostMessage stores a human message together with what it does: it answers the session's oldest
     // open ask_human question (an approval with request gate "input"), or else tells the agents of
     // its unfinished run; with Run, it starts that run with the message as input "message" instead.
-    // An error means that nothing was stored. PostedMessage reports the event, the run it answered,
-    // told or started, and whether an earlier post with the run's key had started it.
+    // An error means that nothing was stored, unless the connection to the store was lost during the
+    // commit; a run's idempotency key makes trying again safe. PostedMessage reports the event, the run
+    // it answered, told or started, and whether an earlier post with the run's key had started it.
     PostMessage(ctx context.Context, message HumanMessage) (PostedMessage, error)
     // Resume records by as the actor of the events that mark the resumption. The fields of limits
     // that are set replace the run's, capped at MaxLimits.
