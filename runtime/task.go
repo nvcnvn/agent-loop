@@ -236,6 +236,9 @@ func (spec taskSpec) retries(ctx context.Context, attempt int, err error) bool {
 		!errors.Is(err, errLoopDetected) && !errors.Is(err, core.ErrPolicyDenied)
 }
 
+// taskResumed is the system event of a task that another execution of its run goes on with.
+const taskResumed = "task_resumed"
+
 // attemptTask runs one attempt of spec: a new task, or prior from where it stopped.
 func (o *Orchestrator) attemptTask(ctx context.Context, runID core.RunID, in StartRunInput, spec taskSpec, attempt int, prior *taskProgress) (string, core.TaskID, error) {
 	task := store.Task{
@@ -258,7 +261,7 @@ func (o *Orchestrator) attemptTask(ctx context.Context, runID core.RunID, in Sta
 			prior.replies = 0 // it starts another attempt, with all its tool loops
 		}
 		ev = in.scope(runID, task.ID).event(core.EvSystem, core.VisibilityInternal,
-			map[string]any{"event": "task_resumed", "agent": spec.agent.Name, "after_failure": failed})
+			map[string]any{"event": taskResumed, "agent": spec.agent.Name, "after_failure": failed})
 	} else {
 		ev = in.scope(runID, task.ID).event(core.EvTaskSpawned, core.VisibilityInternal, map[string]any{
 			"agent": spec.agent.Name, "stage": spec.stage, "prompt": spec.prompt,

@@ -20,7 +20,8 @@
    stopping its processes fails (`TestRunThatKeepsKillingItsProcessFails`), but not the runs queued
    behind it (`TestRunsBehindOneThatKillsItsProcessesAreNotBlamed`).
 5. Resume a failed or timed-out run: it goes back to `queued`, completed tasks are reused and the
-   failed task goes on. Succeeded and canceled runs cannot be resumed.
+   failed task goes on with all its tool loops, whatever process executes it
+   (`TestATaskResumedAfterAFailureHasAllItsToolLoops`). Succeeded and canceled runs cannot be resumed.
 6. Agents see the session's earlier human messages (always as user turns) and earlier runs' answers
    (as assistant turns) between their instructions and the stage prompt.
 7. Post a message that starts a run with it as input (`TestPostMessageStartsARun`).

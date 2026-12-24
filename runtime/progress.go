@@ -174,11 +174,16 @@ func (o *Orchestrator) loadProgress(ctx context.Context, run store.Run) (*progre
 			}
 			t.told[ev.StepID] = true
 		case core.EvSystem:
-			var s struct{ Event, Stage, Kind string }
+			var s struct {
+				Event, Stage, Kind string
+				AfterFailure       bool `json:"after_failure"`
+			}
 			if json.Unmarshal(ev.Payload, &s) != nil {
 				continue
 			}
 			switch {
+			case s.Event == taskResumed && s.AfterFailure:
+				t.replies = 0
 			case s.Event == loopDetected && s.Kind == repeatedDrafts:
 				p.drafting[s.Stage] = true
 			case s.Event == stageHandedBack:
