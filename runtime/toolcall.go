@@ -40,6 +40,8 @@ type plannedTool struct {
 	slot             string
 	requiresApproval bool
 	approvalReason   string
+	builtin          bool
+	reserved         bool // counts toward the tool's budget; it no longer does if the call never starts
 	runParallel      bool
 	budgets          []policy.ToolBudget
 	answer           *model.Message // stored by an earlier execution
@@ -54,57 +56,121 @@ func (o *Orchestrator) runToolCalls(ctx context.Context, at scope, calls []model
 	if err != nil {
 		return nil, err
 	}
-	gctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	for i := range plans {
-		p := &plans[i]
-		if !p.requiresApproval {
-			continue
-		}
-		request := mustJSON(map[string]any{"tool": p.call.Tool.Name, "input": jsonOrText(p.call.Input)})
-		approval, err := o.awaitApproval(gctx, at.at(p.call.StepID), p.approvalReason, map[string]any{"tool": p.call.Tool.Name}, request)
-		if err != nil {
-			return nil, err
-		}
-		if approval.Status != "approved" {
-			p.refused = fmt.Errorf("call to tool %s was not approved (%s)", p.call.Tool.Name, approval.Status)
-			o.Budget.ReleaseTool(at.run, p.call.Tool.Name)
-		}
+	// Once a call failed the task, nobody needs to decide about the others.
+	waiting, stopWaiting := context.WithCancel(ctx)
+	defer stopWaiting()
+	approvals, err := o.askForCalls(waiting, at, plans)
+	if err != nil {
+		return nil, err
+	}
+	var once sync.Once
+	var failed error // by the first call that failed the task
+	fail := func(err error) {
+		once.Do(func() { failed = err })
+		stopWaiting()
 	}
 
 	out := make([]model.Message, len(plans))
-	errs := make([]error, len(plans))
-	group := make(chan struct{}, max(maxParallel, 1))
-	var wg sync.WaitGroup
-	for i, p := range plans {
+	slots := make(chan struct{}, max(maxParallel, 1))
+	clock := &o.state(at.run).clock
+	run := func(i int) (err error) {
+		p := plans[i]
+		defer func() {
+			if p.reserved {
+				o.Budget.ReleaseTool(at.run, p.call.Tool.Name)
+			}
+		}()
+		if a := approvals[i]; a != nil {
+			approval, err := o.answer(waiting, a)
+			if err != nil {
+				if waiting.Err() != nil && ctx.Err() == nil {
+					return nil
+				}
+				return err
+			}
+			if approval.Status != "approved" {
+				p.refused = fmt.Errorf("call to tool %s was not approved (%s)", p.call.Tool.Name, approval.Status)
+			}
+		}
+		if p.runParallel {
+			taken := false
+			clock.waiting(func() {
+				select {
+				case slots <- struct{}{}:
+					taken = true
+				case <-waiting.Done():
+				}
+			})
+			defer func() {
+				if err != nil {
+					fail(err) // before the next call gets the slot
+				}
+				if taken {
+					<-slots
+				}
+			}()
+		}
+		if waiting.Err() != nil {
+			return ctx.Err()
+		}
 		switch {
 		case p.answer != nil:
 			out[i] = *p.answer
 		case p.refused != nil:
-			out[i], errs[i] = o.toolFailed(ctx, at, p.call, p.tc, p.refused, false)
-		case p.runParallel:
-			select {
-			case group <- struct{}{}:
-			case <-gctx.Done():
-				errs[i] = gctx.Err()
-				continue
-			}
-			wg.Go(func() {
-				defer func() { <-group }()
-				out[i], errs[i] = o.invokeTool(gctx, at, p)
-			})
+			out[i], err = o.toolFailed(ctx, at, p.call, p.tc, p.refused, false)
 		default:
-			wg.Wait()
-			out[i], errs[i] = o.invokeTool(gctx, at, p)
+			out[i], err = o.invokeTool(ctx, waiting, at, &p)
 		}
+		return err
 	}
-	wg.Wait()
-	for _, err := range errs {
-		if err != nil {
-			return nil, err
+	var wg sync.WaitGroup
+	for i, p := range plans {
+		call := func() {
+			if err := run(i); err != nil {
+				fail(err)
+			}
 		}
+		if !p.runParallel {
+			clock.waiting(wg.Wait)
+			call()
+			continue
+		}
+		clock.enter()
+		wg.Go(func() {
+			defer clock.leave()
+			call()
+		})
+	}
+	clock.waiting(wg.Wait)
+	if failed != nil {
+		return nil, failed
 	}
 	return out, nil
+}
+
+// askForCalls asks for every approval the calls need, all at once, and returns each by its call's index.
+func (o *Orchestrator) askForCalls(ctx context.Context, at scope, plans []plannedTool) ([]*asked, error) {
+	approvals := make([]*asked, len(plans))
+	var questions []question
+	var calls []int
+	for i, p := range plans {
+		if p.requiresApproval {
+			questions = append(questions, question{
+				at: at.at(p.call.StepID), key: string(p.call.StepID), reason: p.approvalReason,
+				subject: map[string]any{"tool": p.call.Tool.Name},
+				request: mustJSON(map[string]any{"tool": p.call.Tool.Name, "input": jsonOrText(p.call.Input)}),
+			})
+			calls = append(calls, i)
+		}
+	}
+	if len(questions) == 0 {
+		return approvals, nil
+	}
+	open, err := o.ask(ctx, questions...)
+	for i, a := range open {
+		approvals[calls[i]] = a
+	}
+	return approvals, err
 }
 
 // planToolCalls decides how each call is answered and stores the calls as scheduled, unless earlier has them.
@@ -161,7 +227,7 @@ func (o *Orchestrator) planToolCall(at scope, tc model.ToolCall, started bool, a
 		Secrets:        o.toolSecrets(),
 	}}
 	if exec, ok := builtins[tc.Name]; ok {
-		p.call.Tool, p.exec, p.runParallel = core.ToolDefinition{ID: core.ToolID(tc.Name), Name: tc.Name}, exec, tc.Name == delegateTool
+		p.call.Tool, p.exec, p.builtin, p.runParallel = core.ToolDefinition{ID: core.ToolID(tc.Name), Name: tc.Name}, exec, true, tc.Name == delegateTool
 		return p
 	}
 	t, ok := allowed[tc.Name]
@@ -185,7 +251,7 @@ func (o *Orchestrator) planToolCall(at scope, tc model.ToolCall, started bool, a
 			p.refused = err
 			return p
 		}
-		p.requiresApproval, p.approvalReason = t.requiresApproval, t.approvalReason
+		p.reserved, p.requiresApproval, p.approvalReason = true, t.requiresApproval, t.approvalReason
 	}
 	p.exec, p.slot, p.budgets = t.exec, t.slot, t.budgets
 	p.runParallel = t.def.Concurrency == core.ConcurrencyParallelRead || t.def.Concurrency == core.ConcurrencyParallelIsolatedWrite
@@ -207,7 +273,12 @@ func repeatable(def core.ToolDefinition) bool {
 }
 
 // invokeTool runs a tool call, retrying it as ToolRetry allows, within its time budgets.
-func (o *Orchestrator) invokeTool(ctx context.Context, at scope, p plannedTool) (_ model.Message, err error) {
+// Once waiting ends, as another call failed the task, a call that has not started
+// never does, no person is asked, and a delegated agent stops; a tool that runs may finish.
+func (o *Orchestrator) invokeTool(ctx, waiting context.Context, at scope, p *plannedTool) (_ model.Message, err error) {
+	if p.builtin {
+		ctx = waiting
+	}
 	call, tc := p.call, p.tc
 	at = at.at(call.StepID)
 	ctx, span := o.startSpan(ctx, "execute_tool "+call.Tool.Name,
@@ -217,25 +288,23 @@ func (o *Orchestrator) invokeTool(ctx context.Context, at scope, p plannedTool) 
 	defer func() { o.endSpan(span, err) }()
 	// Built-ins take no slot: a delegating task holding one its descendants
 	// wait for would deadlock, and a question would block other runs' questions.
-	if p.slot != "" {
-		limit := o.Concurrency.PerTool
-		if call.Tool.Concurrency == core.ConcurrencyExclusive {
-			limit = 1
-		}
-		releaseTool, err := o.sems.Acquire(ctx, p.slot, limit)
-		if err != nil {
-			return model.Message{}, fmt.Errorf("tool %s: %w", call.Tool.Name, err)
-		}
-		defer releaseTool()
+	slot := &toolSlot{sems: &o.sems, key: p.slot, limit: o.Concurrency.PerTool}
+	if call.Tool.Concurrency == core.ConcurrencyExclusive {
+		slot.limit = 1
 	}
-	if ctx.Err() != nil { // a call stored as started counts as one that may have happened
-		return model.Message{}, fmt.Errorf("tool %s: %w", call.Tool.Name, ctx.Err())
+	if err := slot.take(waiting); err != nil {
+		return model.Message{}, fmt.Errorf("tool %s: %w", call.Tool.Name, err)
 	}
+	defer slot.leave()
+	if waiting.Err() != nil { // a call stored as started counts as one that may have happened
+		return model.Message{}, fmt.Errorf("tool %s: %w", call.Tool.Name, waiting.Err())
+	}
+	p.reserved = false
 	if err := o.emit(ctx, at.event(core.EvToolStarted, core.VisibilityInternal, map[string]any{"tool": call.Tool.Name})); err != nil {
 		return model.Message{}, err
 	}
 	callStart := time.Now()
-	res, took, cost, err := o.executeWithRetries(ctx, at, p.exec, call, p.budgets)
+	res, took, cost, err := o.executeWithRetries(ctx, waiting, at, p.exec, call, p.budgets, slot)
 	if err != nil {
 		span.RecordError(errors.New(o.Redactor.Redact(err.Error())))
 	}
@@ -253,7 +322,7 @@ func (o *Orchestrator) invokeTool(ctx context.Context, at scope, p plannedTool) 
 		return msg, serr
 	}
 	if err != nil {
-		return fail(cmp.Or(costErr, err), costErr != nil || ctx.Err() != nil || errors.Is(err, core.ErrBudgetExceeded) || errors.Is(err, errLoopDetected))
+		return fail(cmp.Or(costErr, err), costErr != nil || ctx.Err() != nil || o.state(at.run).interrupted(ctx) || errors.Is(err, errNotAsked) || errors.Is(err, core.ErrBudgetExceeded) || errors.Is(err, errLoopDetected))
 	}
 	for _, a := range res.Artifacts {
 		if err := o.checkArtifactSize(cmp.Or(a.Name, call.Tool.Name), len(a.Content)); err != nil {
@@ -322,22 +391,52 @@ func (o *Orchestrator) checkArtifactSize(name string, size int) error {
 	return nil
 }
 
+// errNotAsked ends a call that needed a person's permission to go on after another call had failed the task.
+var errNotAsked = errors.New("the task failed before the call could go on")
+
+// within is context.WithTimeout, without a timeout when d is zero.
+func within(ctx context.Context, d time.Duration) (context.Context, context.CancelFunc) {
+	if d == 0 {
+		return ctx, func() {}
+	}
+	return context.WithTimeout(ctx, d)
+}
+
+// toolSlot is a call's place among the running calls of its tool; one without a key needs none.
+type toolSlot struct {
+	sems    *policy.Semaphores
+	key     string
+	limit   int
+	release func()
+}
+
+func (s *toolSlot) take(ctx context.Context) (err error) {
+	if s.key != "" {
+		s.release, err = s.sems.Acquire(ctx, s.key, s.limit)
+	}
+	return err
+}
+
+func (s *toolSlot) leave() {
+	if s.release != nil {
+		s.release()
+		s.release = nil
+	}
+}
+
 // executeWithRetries calls exec until it succeeds or may not be retried, and
 // returns how long its attempts took together and what they cost. Only
 // idempotent and conditionally idempotent tools (each call carries its step ID
 // as idempotency key) are retried, after tool.ErrTransient or a timeout of
 // the call itself, while the run has tool calls and the tool time left.
-func (o *Orchestrator) executeWithRetries(ctx context.Context, at scope, exec tool.Executor, call tool.Call, budgets []policy.ToolBudget) (res tool.Result, took time.Duration, cost int64, err error) {
+func (o *Orchestrator) executeWithRetries(ctx, waiting context.Context, at scope, exec tool.Executor, call tool.Call, budgets []policy.ToolBudget, slot *toolSlot) (res tool.Result, took time.Duration, cost int64, err error) {
 	left, usedUp := o.Budget.ToolTimeLeft(at.run, call.Tool.Name, budgets...)
 	if usedUp {
 		return res, 0, 0, fmt.Errorf("tool %s used its time budget for this run", call.Tool.Name)
 	}
-	bctx := ctx
-	if left > 0 {
-		var cancel context.CancelFunc
-		bctx, cancel = context.WithTimeout(ctx, left)
-		defer cancel()
-	}
+	bctx, stop := within(ctx, left)
+	defer func() { stop() }()
+	since := time.Now()
 	outOfTime := func(err error) error {
 		return fmt.Errorf("tool %s used the rest of its time budget for this run: %w", call.Tool.Name, err)
 	}
@@ -361,8 +460,22 @@ func (o *Orchestrator) executeWithRetries(ctx context.Context, at scope, exec to
 		}
 		if stalled, n := o.LoopDet.ObserveRetry(at.run); stalled {
 			storm := fmt.Errorf("%w: %d retries within %s, the last of tool %s after: %w", errLoopDetected, n, o.LoopDet.RetryWindow, call.Tool.Name, err)
-			if lerr := o.onLoop(ctx, at, "", map[string]any{"kind": "retry_storm", "retries": n, "tool": call.Tool.Name}, storm); lerr != nil {
+			spent := time.Since(since)
+			slot.leave() // a person may be asked, and other calls need not wait for that
+			if lerr := o.onLoop(waiting, at, "", map[string]any{"kind": "retry_storm", "retries": n, "tool": call.Tool.Name}, storm); lerr != nil {
+				if waiting.Err() != nil {
+					lerr = fmt.Errorf("%w: %w", errNotAsked, lerr)
+				}
 				return res, took, cost, lerr
+			}
+			if serr := slot.take(waiting); serr != nil {
+				return res, took, cost, fmt.Errorf("%w: %w", errNotAsked, serr)
+			}
+			if left > 0 { // the answer took none of the tool's time
+				stop()
+				left = max(left-spent, 1)
+				bctx, stop = within(ctx, left)
+				since = time.Now()
 			}
 		}
 		if o.Budget.ReserveToolCall(at.run) != nil {

@@ -58,10 +58,14 @@ func (o *Orchestrator) keepLease(runID core.RunID, st *runState) (stop func()) {
 	}
 }
 
-// interrupted reports whether ctx ended because this process stops executing
-// the run, which another execution then continues, rather than the run ending.
-func interrupted(ctx context.Context) bool {
-	cause := context.Cause(ctx)
+// interrupted reports whether ctx, of the run, ended because this process stops
+// executing the run, which another execution then continues, rather than the run
+// ending. It asks the run's context, as one below may end before it gets the cause.
+func (st *runState) interrupted(ctx context.Context) bool {
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(st.ctx.Err(), context.DeadlineExceeded) {
+		return false
+	}
+	cause := context.Cause(st.ctx)
 	return errors.Is(cause, errShutdown) || errors.Is(cause, store.ErrClaimLost) || errors.Is(cause, errStore)
 }
 

@@ -31,14 +31,8 @@ found in the code. Sizes: S under a day of a person's work, M a few days, L a we
 
 ### 1. Waiting for a person costs nothing
 
-- [ ] **Blocker: keep approvals and questions across a restart** (M, tested). A restart, even a graceful
-  one, cancels them: the person's approval is refused with a conflict and they are asked again.
 - [ ] Park a waiting run (L, tested). It holds its goroutine, lease and slot, so with one slot the next
   run stayed queued. Release all three, and requeue the run in the transaction that stores the answer.
-- [ ] Stop the run's clock while it waits (S, tested). `max_runtime` is 5 minutes by default and an
-  approval stays open for 15, so the run times out before the person must answer.
-- [ ] Ask for all the approvals of one model reply at once (S, tested). Two gated calls are asked one
-  after the other, and calls that need no approval wait for them too.
 
 ### 2. Postgres is the queue
 

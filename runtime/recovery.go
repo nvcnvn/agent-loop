@@ -84,8 +84,9 @@ func (o *Orchestrator) resume(ctx context.Context, tenant core.TenantID, runID c
 	if err != nil {
 		return err
 	}
-	if err := o.Approvals.CancelRunApprovals(ctx, run.TenantID, run.ID); err != nil {
-		return err
+	reopen := run.Status.Terminal() || run.Status == core.RunPaused
+	if reopen {
+		prior.reopen()
 	}
 	if run.CancelRequested {
 		return o.endUnexecuted(ctx, run, claim, prior, core.RunCanceled, "canceled while no process executed it")
@@ -103,17 +104,16 @@ func (o *Orchestrator) resume(ctx context.Context, tenant core.TenantID, runID c
 		return err
 	}
 	o.restoreBudget(run, prior)
-	st.usage = run.Usage
+	st.usage, st.prior = run.Usage, prior
 	stages, tasks := prior.completed()
 	resumed := in.scope(runID, "").event(core.EvSystem, core.VisibilityInternal,
 		map[string]any{"event": "run_resumed", "from_status": run.Status, "reused_stages": stages, "reused_tasks": tasks})
 	resumed.ActorID = by
 	change := store.Change{RunID: runID, Events: []core.Event{resumed}}
-	if run.Status.Terminal() || run.Status == core.RunPaused {
+	if reopen {
 		reopened := stateEvent(in.scope(runID, ""), core.RunQueued, runReopened)
 		reopened.ActorID = by
 		change.Run.Status = core.RunQueued
-		prior.reopen()
 		change.Events = []core.Event{reopened, resumed}
 	}
 	if err := o.commit(ctx, change); err != nil {
@@ -175,13 +175,20 @@ func (o *Orchestrator) restoreBudget(run store.Run, prior *progress) {
 // endUnexecuted gives a run this process claimed but does not execute its final status.
 func (o *Orchestrator) endUnexecuted(ctx context.Context, run store.Run, claim store.Claim, prior *progress, status core.RunStatus, reason string) error {
 	at := scope{tenant: run.TenantID, session: run.SessionID, run: run.ID}
+	events, err := o.withdrawAll(ctx, at, claim.Token, prior)
+	if err != nil {
+		return err
+	}
 	ended := at.event(core.EvRunStateChanged, core.VisibilityPublic, map[string]any{"status": status, "failure_reason": reason})
-	ended.ID = core.EventID(core.NewID())
-	completeEvent(&ended)
-	_, err := o.Store.Commit(ctx, store.Change{
+	events = append(events, ended)
+	for i := range events {
+		events[i].ID = core.EventID(core.NewID())
+		completeEvent(&events[i])
+	}
+	_, err = o.Store.Commit(ctx, store.Change{
 		TenantID: run.TenantID, RunID: run.ID, Token: claim.Token,
 		Run:   store.RunUpdate{Status: status, Reason: reason, Release: true},
-		Tasks: prior.abandoned(), Events: []core.Event{ended},
+		Tasks: prior.abandoned(), Events: events,
 	})
 	return err
 }

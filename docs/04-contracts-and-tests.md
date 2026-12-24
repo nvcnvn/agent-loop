@@ -36,9 +36,10 @@ and not expired, oldest first, as `{"approvals": [{"approval_id", "tenant_id", "
 such run), and `?status=` picks `approved`, `rejected`, `expired`, `canceled` or `all` (where an
 approval that expired before anyone closed it still shows as `requested`). Pages hold `?limit=`
 approvals (1 to 100, default 100); a full page carries `next_after`, which `?after=` takes to get
-the next. `request` holds the `tool` and its `input`, the stage `gate`, `stage` and, for output
-gates, `output`, or for an agent's question `"gate": "input"` and its `question`: whoever may approve sees what they approve, so anyone who can read the session can read tool
-inputs this way, though `tool_call_scheduled` is internal. `POST /v1/approvals/{aid}` with
+the next. `request` holds the `tool` and its `input`; or the stage `gate`, `stage`, for output gates
+`output`, and in `run_again` how often hand-backs have had the stage run again; or for an agent's question
+`"gate": "input"` and its `question`. Whoever may approve sees what they approve, so anyone who can
+read the session can read tool inputs this way, though `tool_call_scheduled` is internal. `POST /v1/approvals/{aid}` with
 `{"decision": "approved" | "rejected", "payload": {...}}` resolves one as the caller's principal,
 which `resolved_by` and the `actor_id` of the `approval_resolved` event record (when the runtime
 closes an approval that expired or whose run ended, `resolved_by` is omitted and `actor_id` is the
@@ -134,7 +135,18 @@ Resume: a run goes on after its last stored step, with the agents it started wit
   idempotent or without side effects; otherwise the model is told that the call was interrupted and
   may or may not have taken effect. A tool with an unknown idempotency hint and a side effect counts
   as not repeatable.
-- The run keeps its usage, and gets `max_runtime` again. Its open approvals are canceled and asked again.
+- The run keeps its usage, and gets `max_runtime` again.
+- Its approvals and questions stay open while no process executes it, and a decision taken then counts.
+  Each is asked once, and an approval counts only for what it was asked about: a stage that starts
+  again after a hand-back, or gives another output, needs a new one. When a person resumes a run that
+  ended or paused, what was approved stays approved, and what was refused or expired is asked again;
+  a loop is not, as resuming the run lets it carry on.
+
+Waiting for people: `max_runtime`, stage and agent timeouts and the reported runtime stand still while
+everything the run does waits for an approval or an answer. The approvals that one model reply needs
+are requested together; each call still waits for the calls before it that may not run in parallel
+with it. The run is `awaiting_approval` while any is open. When the task or stage that asked fails or
+times out, or the run ends, what it still waited for becomes `canceled`, which is not a refusal.
 
 ### 2. SSE Event Contract
 
@@ -237,7 +249,7 @@ nanoseconds, as in `limits`.
 | `failure_policy` | For parallel stages: `fail_fast` (default) fails the stage with the first failure and cancels the other agents; `wait_all` waits for every agent and fails if any failed; `best_effort` fails only if all failed; `quorum` fails, canceling the others, once fewer than `quorum` agents can still succeed. A stage that does not fail has the answers of the agents that succeeded. |
 | `quorum` | For `failure_policy: quorum`, which needs `kind: parallel`, and only then: how many agents must succeed, from 1 to the number of agents. |
 | `depends_on` | Stages that must finish first. When no stage sets it, each stage depends on the one before it. When any stage sets it, a stage without it starts at once, and stages whose dependencies have finished run concurrently. |
-| `timeout` | Bounds the stage's agent work, not its approval gates. When it passes, the run ends `timed_out`. |
+| `timeout` | Bounds the stage's agent work, not its approval gates or time spent waiting for people. When it passes, the run ends `timed_out`. |
 | `retry` | `max_attempts`, counting the first, and `backoff` before the first retry, doubled for each later one. A failed agent task is retried unless the run was canceled, paused or hit its deadline, or the task exhausted a budget, was refused by policy (`policy_denied`), needed a capability its model lacks, or hit a loop. Each attempt is a task and counts as a sub-agent. |
 | `hand_back` | When the stage output matches the regexp `when`, the stage `to` (this stage or one it depends on, directly or not) and every stage depending on it run again, after running stages finish. One hand-back more than `max_times` (default 3) fails the run. |
 | `stop_when` | Regexp. When the stage output matches it, no further stage starts, and the run succeeds once running stages finish. |
@@ -496,7 +508,7 @@ file) decides for each tool whether agents may call it and whether each call wai
   without annotations, is `dangerous` (§5). Re-execution never asks for approval, and it uses the
   policy in force now, so a tool denied since the run fails the copy (§7).
 - `budgets` limits, per run, how often a tool is called (retries and calls refused approval do not
-  count), the time its calls' attempts take together, and the cost units they report. A call
+  count), the time its calls' attempts take together (without waiting for people), and the cost units they report. A call
   starts with at most the time left, which concurrent calls of the tool each get in full, so
   they can overrun it together. A call past a budget, or cut short by the time budget, goes back
   to the model as a tool error.
@@ -537,14 +549,15 @@ file) picks:
 - `approve`: the run asks for an approval whose `request` holds `"gate": "loop"`, the `kind` and
   details; if approved the detector forgets what it saw and the run carries on, otherwise it fails.
   A task that hit a loop is not retried, whatever its stage's retry policy. A pause stops a parallel
-  stage whatever its `failure_policy`. A hand-back loop's approval is awaited before the run handles
-  its other stages' results.
+  stage whatever its `failure_policy`. While a hand-back loop waits for approval, the stages that do
+  not depend on it go on.
+Whatever the response was, resuming the run lets the loop that stopped it carry on, once.
 
 A run whose total tokens or cost units pass the positive fields of `Orchestrator.ApproveAbove`
 (`approve_above` in the config file, e.g. `{"total_tokens": 200000, "cost_units": 5000}`) asks once
 before its next model call for an approval whose `request` holds `"gate": "cost"`, the usage and the
 threshold; concurrent tasks wait for the same answer. Without approval the model calls fail with
-`policy_denied`. A resumed run asks again once it is past the threshold; re-execution never asks.
+`policy_denied`, and resuming the failed run asks again; re-execution never asks.
 
 ### 9. Security and Tenancy Contract
 
@@ -760,8 +773,18 @@ task carries the same code as `fatal` on `tool_call_completed`.
 1. Block a dangerous tool call until approval.
 2. Approve asynchronously and resume the run.
 3. Reject approval; the agent receives the rejection as the tool result and the run continues.
-4. Expire approval and verify timeout handling.
+4. Expire approval and verify timeout handling, also while other calls work
+   (`TestApprovalExpiresWhileAnEarlierCallWorks`).
 5. Ask once before a run goes past its cost threshold (`TestCostThresholdAsksOnce`).
+6. Stop a process while its run waits, whatever it asked for: the question stays open, is answered
+   while no process runs or after, and is asked once (`TestQuestionsOutliveTheirProcess`,
+   `TestAnswersSurviveDeathAtEveryStep`); a gate of a stage that runs again is asked again
+   (`TestGateOfAStageThatRunsAgainIsAskedAgain`), and so is one whose output changed
+   (`TestOutputApprovalCountsForThatOutputOnly`).
+7. Waiting takes no running time (`TestClockStopsWhileARunWaitsForAPerson`), unless something else of
+   the run works (`TestClockRunsWhileAnythingWorks`).
+8. One reply's approvals are asked for together, and hold up only what comes after them
+   (`TestApprovalsOfOneReplyAreAskedTogether`).
 
 ### Memory and Retrieval
 

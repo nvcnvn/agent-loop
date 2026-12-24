@@ -37,16 +37,22 @@ func (o *Orchestrator) runParallelStage(ctx context.Context, runID core.RunID, i
 		out string
 		err error
 	}
+	clock := &o.state(runID).clock
 	gctx, cancel := context.WithCancel(ctx)
-	defer cancel()
 	results := make(chan result, len(stage.Agents))
 	sem := make(chan struct{}, in.Limits.MaxConcurrent)
 	var wg sync.WaitGroup
 	for j, step := range stage.Agents {
+		clock.enter()
 		wg.Go(func() {
-			select {
-			case sem <- struct{}{}:
-			case <-gctx.Done():
+			defer clock.leave()
+			clock.waiting(func() {
+				select {
+				case sem <- struct{}{}:
+				case <-gctx.Done():
+				}
+			})
+			if gctx.Err() != nil {
 				results <- result{idx: j, err: gctx.Err()}
 				return
 			}
@@ -55,10 +61,8 @@ func (o *Orchestrator) runParallelStage(ctx context.Context, runID core.RunID, i
 			results <- result{idx: j, out: out, err: err}
 		})
 	}
-	go func() {
-		wg.Wait()
-		close(results)
-	}()
+	defer wg.Wait()
+	defer cancel()
 
 	policy := stage.FailurePolicy
 	if policy == "" {
@@ -67,7 +71,9 @@ func (o *Orchestrator) runParallelStage(ctx context.Context, runID core.RunID, i
 	collected := make([]result, 0, len(stage.Agents))
 	failures := 0
 	var stageErr error
-	for r := range results {
+	for range stage.Agents {
+		var r result
+		clock.waiting(func() { r = <-results })
 		collected = append(collected, r)
 		if r.err == nil || stageErr != nil {
 			continue
@@ -186,7 +192,7 @@ func (o *Orchestrator) runTask(ctx context.Context, runID core.RunID, in StartRu
 		if retry {
 			if stalled, n := o.LoopDet.ObserveRetry(runID); stalled {
 				storm := fmt.Errorf("%w: %d retries within %s, the last after: %w", errLoopDetected, n, o.LoopDet.RetryWindow, err)
-				if lerr := o.onLoop(ctx, in.scope(runID, ""), "", map[string]any{"kind": "retry_storm", "retries": n, "agent": spec.agent.Name}, storm); lerr != nil {
+				if lerr := o.onLoop(ctx, in.scope(runID, taskID), "", map[string]any{"kind": "retry_storm", "retries": n, "agent": spec.agent.Name}, storm); lerr != nil {
 					retry, err = false, lerr
 				}
 			}
@@ -269,7 +275,7 @@ func (o *Orchestrator) attemptTask(ctx context.Context, runID core.RunID, in Sta
 	actx := ctx
 	if spec.agent.Timeout > 0 {
 		var cancel context.CancelFunc
-		actx, cancel = context.WithTimeout(ctx, spec.agent.Timeout)
+		actx, cancel = o.state(runID).clock.withTimeout(ctx, spec.agent.Timeout)
 		defer cancel()
 	}
 	out, err := o.agentLoop(actx, runID, in, spec, taskID, prior)
@@ -278,7 +284,7 @@ func (o *Orchestrator) attemptTask(ctx context.Context, runID core.RunID, in Sta
 	}
 	o.endSpan(span, err)
 	if err != nil {
-		if !interrupted(ctx) {
+		if !o.state(runID).interrupted(ctx) {
 			task.Status, task.Error = core.TaskFailed, err.Error()
 			_ = o.commit(ctx, store.Change{RunID: runID, Tasks: []store.Task{task}})
 		}
@@ -292,6 +298,9 @@ func (o *Orchestrator) attemptTask(ctx context.Context, runID core.RunID, in Sta
 func (o *Orchestrator) agentLoop(ctx context.Context, runID core.RunID, in StartRunInput, spec taskSpec, taskID core.TaskID, prior *taskProgress) (string, error) {
 	agent := spec.agent
 	at := in.scope(runID, taskID)
+	if err := o.openLoops(ctx, at); err != nil {
+		return "", err
+	}
 	messages := []model.Message{}
 	if agent.Instructions != "" {
 		messages = append(messages, model.Message{Role: model.RoleSystem, Content: agent.Instructions})

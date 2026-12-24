@@ -21,10 +21,15 @@ type progress struct {
 	stages map[string][]map[string]string // per stage, the outputs of each time it completed
 	tasks  map[string][]*taskProgress     // per taskKey or delegating step, oldest first
 	tools  map[string]*toolUse
-	all    map[core.TaskID]*taskProgress
-	total  int             // tasks the run has created
-	called int64           // tool calls it has made, retries included
-	open   []*taskProgress // tasks that had not ended
+	// approvals holds, per question key, those whose answer this execution may still need, oldest first.
+	approvals map[string][]*asked
+	// drafting holds the stages whose hand-back loop stopped the run, passed how often a person had each go on after one.
+	drafting map[string]bool
+	passed   map[string]int
+	all      map[core.TaskID]*taskProgress
+	total    int             // tasks the run has created
+	called   int64           // tool calls it has made, retries included
+	open     []*taskProgress // tasks that had not ended
 }
 
 type toolUse struct {
@@ -54,10 +59,10 @@ type callProgress struct {
 	content string // what the model is told, once it is done
 }
 
+func taskKey(stage, agent, prompt string) string { return stage + "\x00" + agent + "\x00" + prompt }
+
 // runReopened is the reason of the state change of an ended or paused run that someone resumed.
 const runReopened = "resumed"
-
-func taskKey(stage, agent, prompt string) string { return stage + "\x00" + agent + "\x00" + prompt }
 
 // loadProgress reads the run's progress from its tasks and events. Tasks of a
 // completed stage are left out, as the stage's stored outputs stand for them.
@@ -70,7 +75,20 @@ func (o *Orchestrator) loadProgress(ctx context.Context, run store.Run) (*progre
 	if err != nil {
 		return nil, err
 	}
-	p := &progress{stages: map[string][]map[string]string{}, tasks: map[string][]*taskProgress{}, tools: map[string]*toolUse{}, all: map[core.TaskID]*taskProgress{}, total: len(tasks)}
+	approvals, err := o.Approvals.ListApprovals(ctx, run.TenantID, store.ApprovalFilter{RunID: run.ID})
+	if err != nil {
+		return nil, err
+	}
+	p := &progress{
+		stages: map[string][]map[string]string{}, tasks: map[string][]*taskProgress{}, tools: map[string]*toolUse{},
+		approvals: map[string][]*asked{}, drafting: map[string]bool{}, passed: map[string]int{}, all: map[core.TaskID]*taskProgress{}, total: len(tasks),
+	}
+	questions := map[core.ApprovalID]*asked{}
+	for _, a := range approvals {
+		if a.Status != "canceled" { // the runtime withdrew it, so nobody refused
+			questions[a.ID] = &asked{approval: a}
+		}
+	}
 	steps := map[core.StepID]*callProgress{}
 	inStage := map[string][]core.TaskID{}
 	settled := map[core.TaskID]bool{}
@@ -98,6 +116,10 @@ func (o *Orchestrator) loadProgress(ctx context.Context, run store.Run) (*progre
 			if change.Reason == runReopened {
 				p.reopen()
 			}
+		case core.EvApprovalReq, core.EvApprovalRes:
+			if err := p.addApprovalEvent(questions, ev); err != nil {
+				return nil, fmt.Errorf("event %s: %w", ev.ID, err)
+			}
 		case core.EvModelStarted, core.EvModelCompleted:
 			if err := t.addModelEvent(ev); err != nil {
 				return nil, fmt.Errorf("event %s: %w", ev.ID, err)
@@ -114,9 +136,15 @@ func (o *Orchestrator) loadProgress(ctx context.Context, run store.Run) (*progre
 				}
 			}
 		case core.EvSystem:
-			var s struct{ Event, Stage string }
+			var s struct{ Event, Stage, Kind string }
 			if json.Unmarshal(ev.Payload, &s) != nil {
 				continue
+			}
+			switch {
+			case s.Event == loopDetected && s.Kind == repeatedDrafts:
+				p.drafting[s.Stage] = true
+			case s.Event == stageHandedBack:
+				delete(p.drafting, s.Stage)
 			}
 			if s.Event == toolCallRetried {
 				p.called++
@@ -148,13 +176,124 @@ func (o *Orchestrator) loadProgress(ctx context.Context, run store.Run) (*progre
 	return p, nil
 }
 
-// reopen notes that a person resumed the run here: the tasks that failed get all their attempts again.
+// reopen notes that a person resumed the run here: the tasks that failed get
+// all their attempts again, and what was not approved is asked again.
 func (p *progress) reopen() {
 	for _, t := range p.all {
 		if t.spawned != "" && t.Status == core.TaskFailed {
 			t.forgiven = t.Attempt - 1
 		}
 	}
+	for key := range p.drafting {
+		p.passed[key]++
+	}
+	clear(p.drafting)
+	for key, q := range p.approvals {
+		p.approvals[key] = slices.DeleteFunc(q, func(a *asked) bool { return a.approval.Status != "approved" })
+	}
+}
+
+func (p *progress) addApprovalEvent(questions map[core.ApprovalID]*asked, ev core.Event) error {
+	var about struct {
+		Approval          core.ApprovalID `json:"approval_id"`
+		Gate, Stage, Loop string
+	}
+	var subject map[string]any
+	if err := cmp.Or(json.Unmarshal(ev.Payload, &about), json.Unmarshal(ev.Payload, &subject)); err != nil {
+		return err
+	}
+	a := questions[about.Approval]
+	if a == nil {
+		return nil
+	}
+	if ev.Type == core.EvApprovalRes {
+		a.recorded = true
+		return nil
+	}
+	for _, field := range []string{"approval_id", "reason", "expires_at"} {
+		delete(subject, field)
+	}
+	a.question = question{
+		at:  scope{tenant: ev.TenantID, session: ev.SessionID, run: ev.RunID, task: ev.TaskID, step: ev.StepID},
+		key: string(ev.StepID), reason: a.approval.Reason, subject: subject, request: a.approval.Request,
+	}
+	switch about.Gate {
+	case startGate, outputGate:
+		a.key = gateKey(about.Gate, about.Stage)
+	case loopGate:
+		a.loop, a.key = true, loopKey(ev.TaskID, about.Loop)
+	case costGateName:
+		a.key = gateKey(costGateName, "")
+	}
+	p.approvals[a.key] = append(p.approvals[a.key], a)
+	return nil
+}
+
+// takeApproval returns the next approval an earlier execution asked for under key, or nil.
+func (p *progress) takeApproval(key string) *asked {
+	if p == nil {
+		return nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	q := p.approvals[key]
+	if len(q) == 0 {
+		return nil
+	}
+	p.approvals[key] = q[1:]
+	return q[0]
+}
+
+// passLoop reports whether a person resumed the run after the stage's next hand-back loop, which is their permission to carry on.
+func (p *progress) passLoop(stage string) bool {
+	if p == nil {
+		return false
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.passed[stage] == 0 {
+		return false
+	}
+	p.passed[stage]--
+	return true
+}
+
+// unrecorded returns the approvals whose answer no event tells and this execution did not ask for again, oldest first.
+func (p *progress) unrecorded() []*asked {
+	if p == nil {
+		return nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var out []*asked
+	for _, q := range p.approvals {
+		for _, a := range q {
+			if !a.recorded {
+				out = append(out, a)
+			}
+		}
+	}
+	slices.SortFunc(out, func(a, b *asked) int { return cmp.Compare(a.approval.ID, b.approval.ID) })
+	return out
+}
+
+// loops returns the questions about loops that an earlier execution detected in the task, oldest first.
+func (p *progress) loops(task core.TaskID) []question {
+	if p == nil {
+		return nil
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	var out []question
+	for _, q := range p.approvals {
+		for _, a := range q {
+			if a.loop && a.at.task == task {
+				out = append(out, a.question)
+			}
+		}
+	}
+	slices.SortFunc(out, func(a, b question) int { return cmp.Compare(a.at.step, b.at.step) })
+	return out
 }
 
 // addTask files t under its key, in place of the failed attempt it retried.

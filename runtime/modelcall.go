@@ -92,6 +92,9 @@ func (o *Orchestrator) chat(ctx context.Context, agent Agent, req model.ChatRequ
 }
 
 // costGate holds a run's one answer to whether it may go past ApproveAbove.
+// costGateName marks the approval of a run past ApproveAbove.
+const costGateName = "cost"
+
 type costGate struct {
 	mu       sync.Mutex
 	asking   chan struct{} // closed when the caller asking a human is done; nil when nobody asks
@@ -120,10 +123,14 @@ func (o *Orchestrator) checkCost(ctx context.Context, at scope) error {
 	for !g.answered && g.asking != nil {
 		asking := g.asking
 		g.mu.Unlock()
-		select {
-		case <-asking:
-		case <-ctx.Done():
-			return ctx.Err()
+		st.clock.waiting(func() {
+			select {
+			case <-asking:
+			case <-ctx.Done():
+			}
+		})
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 		g.mu.Lock()
 	}
@@ -135,9 +142,11 @@ func (o *Orchestrator) checkCost(ctx context.Context, at scope) error {
 	g.asking = asking
 	g.mu.Unlock()
 
-	subject := map[string]any{"gate": "cost", "total_tokens": used.TotalTokens, "cost_units": used.CostUnits,
+	subject := map[string]any{"gate": costGateName, "total_tokens": used.TotalTokens, "cost_units": used.CostUnits,
 		"approve_above": map[string]int64{"total_tokens": limit.TotalTokens, "cost_units": limit.CostUnits}}
-	approval, err := o.awaitApproval(ctx, at.at(core.StepID(core.NewID())), "run passed its cost approval threshold", subject, mustJSON(subject))
+	approval, err := o.awaitApproval(ctx, question{
+		at: at.at(core.StepID(core.NewID())), key: gateKey(costGateName, ""), reason: "run passed its cost approval threshold", subject: subject, request: mustJSON(subject),
+	})
 	status := approval.Status
 	g.mu.Lock()
 	defer g.mu.Unlock()

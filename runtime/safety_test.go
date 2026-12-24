@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -151,7 +152,7 @@ func TestLoopAsksForApproval(t *testing.T) {
 	}
 }
 
-// Acceptance: §Human Approval – a run past its cost threshold asks once before calling models again.
+// Acceptance: §Human Approval #5 – a run past its cost threshold asks once before calling models again.
 func TestCostThresholdAsksOnce(t *testing.T) {
 	for _, decision := range []string{"approved", "rejected"} {
 		t.Run(decision, func(t *testing.T) {
@@ -188,31 +189,45 @@ func TestCostThresholdAsksOnce(t *testing.T) {
 }
 
 func TestCostThresholdAsksAgainWhenTheAskerGivesUp(t *testing.T) {
-	prov := model.NewMockProvider(
-		model.MockResponse{ToolCalls: []model.ToolCall{{ID: "1", Name: "echo", Input: json.RawMessage(`{"text":"x"}`)}}, Usage: core.Usage{TotalTokens: 20}},
-		model.MockResponse{Content: "done"},
-	)
-	orch, s, sid := setup(t, []runtime.Agent{{Name: "ag", Model: "m", Provider: prov, Tools: []string{"echo"}, Timeout: 200 * time.Millisecond}})
+	// While the other agent works, the clock of the waiting one runs on.
+	started, busy := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	prov := replyFunc(func(req model.ChatRequest) model.ChatResponse {
+		if len(toolAnswers(req)) > 0 {
+			return answer("done")
+		}
+		<-started // so that the other agent does not ask
+		r := callTools(`echo {"text":"x"}`)
+		r.Usage.TotalTokens = 20
+		return r
+	})
+	orch, s, sid := setup(t, []runtime.Agent{
+		{Name: "ag", Model: "m", Provider: prov, Tools: []string{"echo"}, Timeout: 100 * time.Millisecond},
+		{Name: "busy", Model: "m", Provider: replyFunc(func(model.ChatRequest) model.ChatResponse {
+			once.Do(func() { close(started) })
+			<-busy
+			return answer("x")
+		})},
+	})
 	orch.ApproveAbove = core.Usage{TotalTokens: 10}
 	ctx, cancel := waitCtx()
 	defer cancel()
 	wf := oneStage("ag")
-	wf.Stages[0].Retry = runtime.RetryPolicy{MaxAttempts: 2, Backoff: time.Millisecond}
+	wf.Stages = append(wf.Stages, runtime.Stage{Name: "busy", Agents: []runtime.AgentStep{{Name: "busy", Prompt: "x"}}},
+		runtime.Stage{Name: "last", DependsOn: []string{"s", "busy"}, Agents: []runtime.AgentStep{{Name: "busy", Prompt: "x"}}})
+	wf.Stages[0].Retry = runtime.RetryPolicy{MaxAttempts: 20, Backoff: time.Nanosecond}
 	runID, err := orch.StartRun(ctx, runtime.StartRunInput{SessionID: sid, Workflow: wf})
 	if err != nil {
 		t.Fatal(err)
 	}
-	var second core.ApprovalID
-	for second == "" && ctx.Err() == nil {
-		open, _ := s.ListApprovals(ctx, core.DefaultTenant, store.ApprovalFilter{RunID: runID})
-		if len(open) == 2 && open[1].Status == "requested" {
-			second = open[1].ID
+	for approved := false; !approved; time.Sleep(time.Millisecond) {
+		if ctx.Err() != nil {
+			t.Fatal("no second approval was asked for")
 		}
-		time.Sleep(10 * time.Millisecond)
+		all, _ := s.ListApprovals(ctx, core.DefaultTenant, store.ApprovalFilter{RunID: runID})
+		approved = len(all) > 1 && s.ResolveApproval(ctx, core.DefaultTenant, all[len(all)-1].ID, "approved", core.DefaultPrincipal, nil) == nil
 	}
-	if err := s.ResolveApproval(ctx, core.DefaultTenant, second, "approved", core.DefaultPrincipal, nil); err != nil {
-		t.Fatal(err)
-	}
+	close(busy)
 	if res, err := orch.Wait(ctx, core.DefaultTenant, runID); err != nil || res.Outputs["s"] != "done" {
 		t.Fatalf("res=%+v err=%v", res, err)
 	}

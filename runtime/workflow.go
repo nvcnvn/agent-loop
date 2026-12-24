@@ -332,21 +332,24 @@ func render(tmpl string, input, vars map[string]string, feedback string) string 
 // hand-backs and stop conditions, and records stage outputs in vars.
 func (o *Orchestrator) runStages(ctx context.Context, runID core.RunID, in StartRunInput, p *plan, vars map[string]string) error {
 	type finished struct {
-		i    int
-		out  string
-		vars map[string]string
-		err  error
+		i       int
+		out     string
+		vars    map[string]string
+		err     error
+		carryOn bool // the stage finished before; this lets its hand-back loop go on
 	}
 	const (
 		pending = iota
 		running
 		done
 	)
+	clock := &o.state(runID).clock
 	n := len(p.stages)
 	state := make([]int, n)
 	handBacks := make([]int, n)
 	feedback := make([]string, n)
-	results := make(chan finished)
+	rounds := make([]int, n)          // how often a hand-back had the stage run again
+	results := make(chan finished, n) // room for all, so that no finished stage counts as busy
 	gctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
@@ -362,9 +365,11 @@ func (o *Orchestrator) runStages(ctx context.Context, runID core.RunID, in Start
 				}
 				state[i] = running
 				active++
-				local := maps.Clone(vars)
+				local, round := maps.Clone(vars), rounds[i]
+				clock.enter()
 				go func() {
-					out, err := o.runStage(gctx, runID, in, p, i, local, feedback[i])
+					defer clock.leave()
+					out, err := o.runStage(gctx, runID, in, p, i, round, local, feedback[i])
 					results <- finished{i: i, out: out, vars: local, err: err}
 				}()
 			}
@@ -373,15 +378,21 @@ func (o *Orchestrator) runStages(ctx context.Context, runID core.RunID, in Start
 			if len(resets) == 0 {
 				return failed
 			}
+			again := map[int]bool{}
 			for _, t := range resets {
 				for _, d := range p.descendantsOrSelf(t) {
-					state[d] = pending
+					again[d] = true
 				}
+			}
+			for d := range again {
+				state[d] = pending
+				rounds[d]++
 			}
 			resets = nil
 			continue
 		}
-		r := <-results
+		var r finished
+		clock.waiting(func() { r = <-results })
 		active--
 		if failed != nil {
 			continue
@@ -392,7 +403,6 @@ func (o *Orchestrator) runStages(ctx context.Context, runID core.RunID, in Start
 			continue
 		}
 		stage := p.stages[r.i]
-		state[r.i] = done
 		vars[stage.Name] = r.out
 		for _, a := range stage.Agents {
 			if v, ok := r.vars[stage.Name+"."+a.Name]; ok {
@@ -400,7 +410,9 @@ func (o *Orchestrator) runStages(ctx context.Context, runID core.RunID, in Start
 			}
 		}
 		if re := p.handWhen[r.i]; re != nil && re.MatchString(r.out) {
-			handBacks[r.i]++
+			if !r.carryOn {
+				handBacks[r.i]++
+			}
 			limit := stage.HandBack.MaxTimes
 			if limit == 0 {
 				limit = defaultHandBacks
@@ -411,20 +423,30 @@ func (o *Orchestrator) runStages(ctx context.Context, runID core.RunID, in Start
 				cancel()
 				continue
 			}
-			drafts := "hand_back:" + stage.Name
-			if stalled, count := o.LoopDet.ObserveReply(runID, drafts, vars[p.stages[to].Name]); stalled {
-				err := fmt.Errorf("%w: stage %q handed back %d near-identical drafts", errLoopDetected, stage.Name, count)
-				if err := o.onLoop(ctx, in.scope(runID, ""), drafts, map[string]any{"kind": "repeated_drafts", "stage": stage.Name, "drafts": count}, err); err != nil {
-					failed = err
-					cancel()
+			if !r.carryOn {
+				drafts := "hand_back:" + stage.Name
+				if stalled, count := o.LoopDet.ObserveReply(runID, drafts, vars[p.stages[to].Name]); stalled && in.prior.passLoop(stage.Name) {
+					o.LoopDet.Clear(runID, drafts)
+				} else if stalled {
+					active++
+					clock.enter()
+					go func() { // a stage that fails meanwhile must be noticed
+						defer clock.leave()
+						err := fmt.Errorf("%w: stage %q handed back %d near-identical drafts", errLoopDetected, stage.Name, count)
+						r.err = o.onLoop(gctx, in.scope(runID, ""), drafts, map[string]any{"kind": repeatedDrafts, "stage": stage.Name, "drafts": count}, err)
+						r.carryOn = true
+						results <- r
+					}()
 					continue
 				}
 			}
-			o.systemEvent(ctx, in.scope(runID, ""), map[string]any{"event": "stage_handed_back", "stage": stage.Name, "to": stage.HandBack.To, "count": handBacks[r.i]})
+			state[r.i] = done
+			o.systemEvent(ctx, in.scope(runID, ""), map[string]any{"event": stageHandedBack, "stage": stage.Name, "to": stage.HandBack.To, "count": handBacks[r.i]})
 			feedback[to] = r.out
 			resets = append(resets, to)
 			continue
 		}
+		state[r.i] = done
 		if re := p.stopWhen[r.i]; re != nil && re.MatchString(r.out) {
 			o.systemEvent(ctx, in.scope(runID, ""), map[string]any{"event": "workflow_stopped", "stage": stage.Name})
 			stopped = true
@@ -432,19 +454,25 @@ func (o *Orchestrator) runStages(ctx context.Context, runID core.RunID, in Start
 	}
 }
 
+// The gates of a stage.
+const (
+	startGate  = "start"
+	outputGate = "output"
+)
+
 // stageCompleted names the system event that stores a stage's outputs, so resuming does not run it again.
 const stageCompleted = "stage_completed"
 
 // runStage runs one stage, between its approval gates, or takes the outputs
 // an earlier execution stored, and returns its aggregated output.
-func (o *Orchestrator) runStage(ctx context.Context, runID core.RunID, in StartRunInput, p *plan, i int, vars map[string]string, feedback string) (string, error) {
+func (o *Orchestrator) runStage(ctx context.Context, runID core.RunID, in StartRunInput, p *plan, i, round int, vars map[string]string, feedback string) (string, error) {
 	stage := p.stages[i]
 	if outputs, ok := in.prior.takeStage(stage.Name); ok {
 		maps.Copy(vars, outputs)
 		return outputs[stage.Name], nil
 	}
 	if stage.ApproveStart {
-		if err := o.stageGate(ctx, runID, in, stage.Name, "start", ""); err != nil {
+		if err := o.stageGate(ctx, runID, in, stage.Name, startGate, round, map[string]any{}); err != nil {
 			return "", err
 		}
 	}
@@ -453,7 +481,7 @@ func (o *Orchestrator) runStage(ctx context.Context, runID core.RunID, in StartR
 	sctx := ctx
 	if stage.Timeout > 0 {
 		var cancel context.CancelFunc
-		sctx, cancel = context.WithTimeout(ctx, stage.Timeout)
+		sctx, cancel = o.state(runID).clock.withTimeout(ctx, stage.Timeout)
 		defer cancel()
 	}
 	var out string
@@ -473,7 +501,7 @@ func (o *Orchestrator) runStage(ctx context.Context, runID core.RunID, in StartR
 		out, err = "", fmt.Errorf("stage %q timed out after %s: %w", stage.Name, stage.Timeout, context.DeadlineExceeded)
 	}
 	if err == nil && stage.ApproveOutput {
-		err = o.stageGate(ctx, runID, in, stage.Name, "output", out)
+		err = o.stageGate(ctx, runID, in, stage.Name, outputGate, round, map[string]any{"output": out})
 	}
 	if err != nil {
 		msg := o.Redactor.Redact(err.Error())
@@ -493,12 +521,14 @@ func (o *Orchestrator) runStage(ctx context.Context, runID core.RunID, in StartR
 }
 
 // stageGate waits for a human to approve starting a stage or its output.
-func (o *Orchestrator) stageGate(ctx context.Context, runID core.RunID, in StartRunInput, stage, gate, output string) error {
-	subject := map[string]any{"stage": stage, "gate": gate}
-	if gate == "output" {
-		subject["output"] = output
+func (o *Orchestrator) stageGate(ctx context.Context, runID core.RunID, in StartRunInput, stage, gate string, round int, detail map[string]any) error {
+	subject := withFields(detail, map[string]any{"stage": stage, "gate": gate})
+	if round > 0 {
+		subject["run_again"] = round // a yes from before the hand-back does not count
 	}
-	approval, err := o.awaitApproval(ctx, in.scope(runID, "").at(core.StepID(core.NewID())), "stage "+gate+" requires approval", subject, mustJSON(subject))
+	approval, err := o.awaitApproval(ctx, question{
+		at: in.scope(runID, "").at(core.StepID(core.NewID())), key: gateKey(gate, stage), exact: true, reason: "stage " + gate + " requires approval", subject: subject, request: mustJSON(subject),
+	})
 	if err != nil {
 		return err
 	}

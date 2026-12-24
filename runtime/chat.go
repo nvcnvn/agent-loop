@@ -43,7 +43,9 @@ func (o *Orchestrator) askHuman(in StartRunInput, runID core.RunID, taskID core.
 			return tool.Result{}, errors.New(`ask_human takes {"question": "..."}`)
 		}
 		subject := map[string]any{"gate": inputGate, "question": req.Question}
-		approval, err := o.awaitApproval(ctx, in.scope(runID, taskID).at(call.StepID), "an agent asks a question", subject, mustJSON(subject))
+		approval, err := o.awaitApproval(ctx, question{
+			at: in.scope(runID, taskID).at(call.StepID), key: string(call.StepID), reason: "an agent asks a question", subject: subject, request: mustJSON(subject),
+		})
 		if err != nil {
 			return tool.Result{}, err
 		}

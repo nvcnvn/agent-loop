@@ -156,6 +156,12 @@ type runState struct {
 	usage   core.Usage // as last stored
 	failed  error      // the write that failed, after which nothing is stored
 
+	clock clock
+	prior *progress // what earlier executions stored; nil for a new run
+
+	asking sync.Mutex
+	open   int // approvals the run waits for
+
 	activity    sync.Mutex
 	lastAt      time.Time
 	lastEvent   string
@@ -166,6 +172,7 @@ type runState struct {
 	cost costGate
 
 	tenant  core.TenantID
+	ctx     context.Context // ends with the execution
 	cancel  context.CancelCauseFunc
 	done    chan struct{}
 	result  *Result
@@ -555,10 +562,12 @@ func (o *Orchestrator) cancelPaused(ctx context.Context, tenant core.TenantID, r
 
 // execute is the main run loop.
 func (o *Orchestrator) execute(ctx context.Context, runID core.RunID, in StartRunInput, st *runState, stopLease func()) {
-	ctx, stopTimer := context.WithTimeout(ctx, in.Limits.MaxRuntime)
+	st.clock.enter()
+	defer st.clock.leave()
+	ctx, stopTimer := st.clock.withTimeout(ctx, in.Limits.MaxRuntime)
 	defer stopTimer()
+	st.ctx = ctx
 
-	startedAt := time.Now().UTC()
 	stageOutputs := map[string]string{}
 	var finalStatus core.RunStatus = core.RunSucceeded
 	var failureReason string
@@ -631,7 +640,7 @@ func (o *Orchestrator) execute(ctx context.Context, runID core.RunID, in StartRu
 	}
 
 	usage := o.Budget.Snapshot(runID)
-	usage.Runtime += time.Since(startedAt)
+	usage.Runtime += st.clock.now()
 
 	stopIdleWatch()
 	stopLease()
@@ -644,7 +653,7 @@ func (o *Orchestrator) execute(ctx context.Context, runID core.RunID, in StartRu
 	}
 	// Whatever stopped this execution, a run that got to its end or to a pause has that recorded.
 	var final error
-	if !interrupted(ctx) || finalStatus == core.RunSucceeded || finalStatus == core.RunPaused {
+	if !st.interrupted(ctx) || finalStatus == core.RunSucceeded || finalStatus == core.RunPaused {
 		output, _ := json.Marshal(stageOutputs)
 		at := in.scope(runID, "")
 		var events []core.Event
@@ -654,6 +663,9 @@ func (o *Orchestrator) execute(ctx context.Context, runID core.RunID, in StartRu
 			}
 			events = append(events, errorEvent(at, core.VisibilityParticipant, runErr, map[string]any{"scope": "run"}))
 		}
+		withdrawn, err := o.withdrawAll(context.WithoutCancel(ctx), in.scope(runID, ""), st.token, in.prior)
+		o.logErr(ctx, "cancel approvals left open", err, "run_id", runID)
+		events = append(events, withdrawn...)
 		final = o.commit(ctx, store.Change{
 			RunID:  runID,
 			Run:    store.RunUpdate{Status: finalStatus, Reason: failureReason, Usage: &usage, Output: output, Release: true},

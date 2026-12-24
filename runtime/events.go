@@ -37,6 +37,10 @@ func (s scope) at(step core.StepID) scope {
 	return s
 }
 
+func (s scope) ofRun() scope {
+	return scope{tenant: s.tenant, session: s.session, run: s.run}
+}
+
 // event returns an event of the scope with payload as JSON.
 func (s scope) event(typ string, vis core.Visibility, payload map[string]any) core.Event {
 	return core.Event{
