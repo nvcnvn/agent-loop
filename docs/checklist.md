@@ -34,9 +34,6 @@ S under a day of a person's work, M a few days, L a week or more.
   them a single agent. Whether to add agents then becomes a measurement.
 - [ ] Store a model request once (M, tested). Each call stores the whole conversation again: 30 tool
   calls with 4 KB inputs stored 2.1 MB. Store what each call added.
-- [ ] Tell a store failure from a bad request (S, read). `POST /v1/runs` answers both with 400, so clients
-  do not retry an outage.
-- [ ] A request ID on REST errors and logs (S, read).
 
 ## Waiting for evidence
 

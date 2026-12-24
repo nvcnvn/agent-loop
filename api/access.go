@@ -29,14 +29,14 @@ func (s *Server) allowSession(w http.ResponseWriter, r *http.Request, sid core.S
 		return false
 	}
 	if _, err := s.Store.GetSession(r.Context(), id.Tenant, sid); err != nil {
-		writeStoreErr(w, err)
+		writeFailure(w, err)
 		return false
 	}
 	var role policy.SessionRole
 	if !id.Role.Operates() {
 		p, err := s.Store.GetParticipant(r.Context(), id.Tenant, sid, id.Principal)
 		if err != nil && !errors.Is(err, core.ErrNotFound) {
-			writeStoreErr(w, err)
+			writeFailure(w, err)
 			return false
 		}
 		role = policy.SessionRole(p.Role)
@@ -61,7 +61,7 @@ func (s *Server) allowRun(w http.ResponseWriter, r *http.Request, rid core.RunID
 	}
 	run, err := s.Store.GetRun(r.Context(), tenantOf(r), rid)
 	if err != nil {
-		writeStoreErr(w, err)
+		writeFailure(w, err)
 		return store.Run{}, false
 	}
 	return run, s.allowSession(w, r, run.SessionID, n)
@@ -73,19 +73,6 @@ func allowRole(w http.ResponseWriter, allowed bool) bool {
 		writeErr(w, http.StatusForbidden, "forbidden", "your role does not allow this")
 	}
 	return allowed
-}
-
-// writeNotFound answers alike for what does not exist and what the caller may not see.
-func writeNotFound(w http.ResponseWriter) {
-	writeErr(w, http.StatusNotFound, "not_found", core.ErrNotFound.Error())
-}
-
-func writeStoreErr(w http.ResponseWriter, err error) {
-	if errors.Is(err, core.ErrNotFound) {
-		writeNotFound(w)
-		return
-	}
-	writeErr(w, http.StatusInternalServerError, "internal_error", err.Error())
 }
 
 // visible reports whether the caller's role may read events and messages of visibility v.
@@ -100,7 +87,7 @@ func (s *Server) listParticipants(w http.ResponseWriter, r *http.Request) {
 	}
 	list, err := s.Store.ListParticipants(r.Context(), tenantOf(r), sid)
 	if err != nil {
-		writeStoreErr(w, err)
+		writeFailure(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"participants": list})
@@ -124,12 +111,12 @@ func (s *Server) putParticipant(w http.ResponseWriter, r *http.Request) {
 	}
 	p := store.Participant{TenantID: tenantOf(r), SessionID: sid, PrincipalID: pid, Role: string(req.Role)}
 	if err := s.Store.PutParticipant(r.Context(), p); err != nil {
-		writeStoreErr(w, err)
+		writeFailure(w, err)
 		return
 	}
 	got, err := s.Store.GetParticipant(r.Context(), p.TenantID, sid, pid)
 	if err != nil {
-		writeStoreErr(w, err)
+		writeFailure(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, got)
@@ -145,7 +132,7 @@ func (s *Server) removeParticipant(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.Store.RemoveParticipant(r.Context(), tenantOf(r), sid, pid); err != nil {
-		writeStoreErr(w, err)
+		writeFailure(w, err)
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)

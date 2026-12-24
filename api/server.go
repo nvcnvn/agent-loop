@@ -7,7 +7,6 @@ import (
 	"context"
 	"embed"
 	"encoding/json"
-	"errors"
 	"io/fs"
 	"log/slog"
 	"net/http"
@@ -86,6 +85,8 @@ func (s *Server) Handler() http.Handler {
 		}
 		started := time.Now()
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		reqID := requestID(r)
+		rec.Header().Set(requestIDHeader, reqID)
 		_, r.Pattern = mux.Handler(r)
 		route := r.Pattern
 		id, err := s.resolve(r)
@@ -101,11 +102,18 @@ func (s *Server) Handler() http.Handler {
 		}
 		s.Metrics.Observe("agentloop_http_request_duration_seconds", time.Since(started).Seconds(),
 			"route", route, "code", strconv.Itoa(rec.status))
-		attrs := []any{"method", r.Method, "path", r.URL.Path, "status", rec.status, "duration", time.Since(started)}
+		attrs := []any{"method", r.Method, "path", r.URL.Path, "request_id", reqID, "status", rec.status, "duration", time.Since(started)}
 		if err == nil {
 			attrs = append(attrs, "tenant_id", id.Tenant)
 		}
-		s.Log.InfoContext(r.Context(), "http request", attrs...)
+		level := slog.LevelInfo
+		if rec.err != nil {
+			attrs = append(attrs, "err", rec.err)
+			if r.Context().Err() == nil { // else the client has left
+				level = slog.LevelError
+			}
+		}
+		s.Log.Log(r.Context(), level, "http request", attrs...)
 	})
 }
 
@@ -190,6 +198,7 @@ func (s *Server) resolve(r *http.Request) (Identity, error) {
 type statusRecorder struct {
 	http.ResponseWriter
 	status int
+	err    error // what the server failed at
 }
 
 func (r *statusRecorder) WriteHeader(code int) {
@@ -222,28 +231,10 @@ func (s *Server) debugConsole(w http.ResponseWriter, r *http.Request) {
 	http.ServeFileFS(w, r, webFS, "web/index.html")
 }
 
-type errorResp struct {
-	Code      string `json:"code"`
-	Message   string `json:"message"`
-	Retryable bool   `json:"retryable"`
-}
-
 func writeJSON(w http.ResponseWriter, status int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(v)
-}
-
-func writeErr(w http.ResponseWriter, status int, code, msg string) {
-	writeJSON(w, status, errorResp{Code: code, Message: msg, Retryable: status == http.StatusServiceUnavailable})
-}
-
-func writeDecodeErr(w http.ResponseWriter, err error) {
-	if tooLarge := (*http.MaxBytesError)(nil); errors.As(err, &tooLarge) {
-		writeErr(w, http.StatusRequestEntityTooLarge, "validation_error", err.Error())
-		return
-	}
-	writeErr(w, http.StatusBadRequest, "validation_error", err.Error())
 }
 
 func tenantOf(r *http.Request) core.TenantID { return identityOf(r).Tenant }

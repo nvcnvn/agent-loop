@@ -260,5 +260,8 @@ var ErrOverloaded = errors.New("overloaded")
 // ErrNotFound is returned by stores.
 var ErrNotFound = errors.New("not found")
 
+// ErrInvalid is returned for what the caller must change before it can be accepted.
+var ErrInvalid = errors.New("invalid")
+
 // ErrConflict is returned for idempotency / optimistic concurrency conflicts.
 var ErrConflict = errors.New("conflict")

@@ -15,8 +15,10 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -263,11 +265,11 @@ func (o *Orchestrator) prepareRun(ctx context.Context, in *StartRunInput) (core.
 	}
 	if in.Template != "" {
 		if w := in.Workflow; len(w.Stages) > 0 || w.ToolPolicy != nil || w.Name != "" || len(w.InputSchema) > 0 {
-			return "", errors.New("give a workflow or a template, not both")
+			return "", fmt.Errorf("%w: give a workflow or a template, not both", core.ErrInvalid)
 		}
 		wf, ok := o.Workflows[in.Template]
 		if !ok {
-			return "", fmt.Errorf("workflow template %q: %w", in.Template, core.ErrNotFound)
+			return "", fmt.Errorf("%w: no workflow template %q", core.ErrInvalid, in.Template)
 		}
 		in.Workflow = wf
 	}
@@ -278,23 +280,23 @@ func (o *Orchestrator) prepareRun(ctx context.Context, in *StartRunInput) (core.
 	in.agents = agents
 	p, err := compileWorkflow(in.Workflow, in.agents)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("%w: %w", core.ErrInvalid, err)
 	}
 	if err := errors.Join(checkProviders(*in), p.checkInput(in.Input)); err != nil {
-		return "", err
+		return "", fmt.Errorf("%w: %w", core.ErrInvalid, err)
 	}
 	for _, stage := range in.Workflow.Stages {
 		for _, step := range stage.Agents {
 			for _, name := range step.Images {
 				if _, ok := in.Images[name]; !ok {
-					return "", fmt.Errorf("stage %q: agent %s shows image %q, which the run input lacks", stage.Name, step.Name, name)
+					return "", fmt.Errorf("%w: stage %q: agent %s shows image %q, which the run input lacks", core.ErrInvalid, stage.Name, step.Name, name)
 				}
 			}
 		}
 	}
 	for name, img := range in.Images {
 		if err := o.checkArtifactSize("image "+name, len(img.Data)); err != nil {
-			return "", err
+			return "", fmt.Errorf("%w: %w", core.ErrInvalid, err)
 		}
 	}
 	in.plan = p
@@ -311,6 +313,9 @@ func (o *Orchestrator) prepareRun(ctx context.Context, in *StartRunInput) (core.
 func (o *Orchestrator) startedBefore(ctx context.Context, in StartRunInput) (core.RunID, error) {
 	if in.IdempotencyKey == "" {
 		return "", nil
+	}
+	if len(in.IdempotencyKey) > 1024 || strings.ContainsRune(in.IdempotencyKey, 0) || !utf8.ValidString(in.IdempotencyKey) {
+		return "", fmt.Errorf("%w: an idempotency key is plain text of at most 1024 bytes", core.ErrInvalid)
 	}
 	existing, err := o.Store.FindByIdempotency(ctx, in.TenantID, in.IdempotencyKey)
 	if errors.Is(err, core.ErrNotFound) {

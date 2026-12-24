@@ -707,3 +707,18 @@ func TestAnswersInPostgres(t *testing.T) {
 func TestPg_Documents(t *testing.T) {
 	storetest.Documents(t, freshStore(t))
 }
+
+func TestPg_RefusesTextItCannotHold(t *testing.T) {
+	s, ctx := freshStore(t), t.Context()
+	for name, err := range map[string]error{
+		"NUL":     second(s.CreateSession(ctx, store.Session{TenantID: core.DefaultTenant, CreatedBy: core.DefaultPrincipal, Title: "a\x00b"})),
+		"session": second(s.GetSession(ctx, core.DefaultTenant, "urn:uuid:6ba7b810-9dad-11d1-80b4-00c04fd430c8")),
+		"JSON":    second(s.PutAgent(ctx, store.AgentDefinition{TenantID: core.DefaultTenant, Name: "a", Definition: json.RawMessage(`{"instructions":"\u0000"}`)})),
+	} {
+		if !errors.Is(err, core.ErrInvalid) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+func second[T any](_ T, err error) error { return err }

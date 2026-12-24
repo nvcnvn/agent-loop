@@ -623,3 +623,28 @@ func TestEveryEventNamesItsActor(t *testing.T) {
 		t.Fatalf("tasks: %v", taskAgent)
 	}
 }
+
+func TestStartRunSaysWhenTheCallerIsWrong(t *testing.T) {
+	o, _, sid := setup(t, []runtime.Agent{{Name: "a", Model: "m", Provider: model.NewMockProvider()}})
+	o.MaxArtifactBytes = 10
+	asking := oneStage("a")
+	asking.InputSchema = json.RawMessage(`{"type":"object","required":["q"]}`)
+	looking := oneStage("a")
+	looking.Stages[0].Agents[0].Images = []string{"chart"}
+	for name, in := range map[string]runtime.StartRunInput{
+		"no stages":     {},
+		"input":         {Workflow: asking},
+		"image missing": {Workflow: looking},
+		"image too big": {Workflow: oneStage("a"), Images: map[string]model.Image{"x": {MimeType: "image/png", Data: make([]byte, 11)}}},
+		"on_active":     {Workflow: oneStage("a"), OnActive: "maybe"},
+		"key not UTF-8": {Workflow: oneStage("a"), IdempotencyKey: "\xff"},
+		"key too long":  {Workflow: oneStage("a"), IdempotencyKey: strings.Repeat("k", 1025)},
+		"two workflows": {Workflow: oneStage("a"), Template: "t"},
+		"unknown agent": {Workflow: oneStage("b")},
+	} {
+		in.SessionID = sid
+		if _, err := o.StartRun(t.Context(), in); !errors.Is(err, core.ErrInvalid) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}

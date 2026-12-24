@@ -21,7 +21,9 @@ func (o *Orchestrator) Resume(ctx context.Context, tenant core.TenantID, runID c
 	if run.Status == core.RunSucceeded || run.Status == core.RunCanceled {
 		return fmt.Errorf("run %s already %s: %w", run.ID, run.Status, core.ErrConflict)
 	}
-	if _, err := o.storedInput(ctx, run); err != nil {
+	if _, err := o.storedInput(ctx, run); errors.Is(err, errNotExecutable) {
+		return fmt.Errorf("%w: %w", core.ErrConflict, err)
+	} else if err != nil {
 		return err
 	}
 	claim, err := o.Store.ClaimRun(ctx, tenant, runID, o.Owner+"/resume", o.Lease)

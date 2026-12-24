@@ -243,7 +243,7 @@
               "type": "object",
               "description": "Needs `workflow.stages` or `template`.",
               "properties": {
-                "idempotency_key": {"type": "string"},
+                "idempotency_key": {"type": "string", "maxLength": 1024},
                 "on_active": {"enum": ["parallel", "enqueue", "reject", "interrupt"]},
                 "workflow": {"$ref": "#/components/schemas/Workflow"},
                 "template": {"type": "string"},
@@ -407,7 +407,7 @@
           "description": "Needs `workflow.stages` or `template`. `idempotency_key` takes precedence over the header; a key reused in the same session answers the earlier run, in another session 409.",
           "properties": {
             "session_id": {"$ref": "#/components/schemas/ID"},
-            "idempotency_key": {"type": "string"},
+            "idempotency_key": {"type": "string", "maxLength": 1024},
             "on_active": {"enum": ["parallel", "enqueue", "reject", "interrupt"]},
             "workflow": {"$ref": "#/components/schemas/Workflow"},
             "template": {"type": "string", "description": "A workflow template from the server's config file."},
@@ -591,6 +591,7 @@
         "x-stability": "stable",
         "responses": {
           "200": {"description": "The copy's result.", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Result"}}}},
+          "400": {"$ref": "#/components/responses/ValidationError"},
           "401": {"$ref": "#/components/responses/Unauthorized"},
           "403": {"$ref": "#/components/responses/Forbidden"},
           "404": {"$ref": "#/components/responses/NotFound"},
@@ -661,7 +662,7 @@
       "sid": {"name": "sid", "in": "path", "required": true, "description": "Session ID.", "schema": {"$ref": "#/components/schemas/ID"}},
       "rid": {"name": "rid", "in": "path", "required": true, "description": "Run ID.", "schema": {"$ref": "#/components/schemas/ID"}},
       "aid": {"name": "aid", "in": "path", "required": true, "description": "Artifact ID.", "schema": {"$ref": "#/components/schemas/ID"}},
-      "IdempotencyKey": {"name": "Idempotency-Key", "in": "header", "schema": {"type": "string"}, "description": "Used when the body has no `idempotency_key`."}
+      "IdempotencyKey": {"name": "Idempotency-Key", "in": "header", "schema": {"type": "string", "maxLength": 1024}, "description": "Used when the body has no `idempotency_key`."}
     },
     "responses": {
       "ValidationError": {"description": "The request is malformed or invalid (`validation_error`).", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}},
@@ -686,11 +687,12 @@
       "Duration": {"type": ["string", "integer"], "format": "int64", "description": "Text such as `30s`, `1m30s` or `2h`, or nanoseconds. Answers give nanoseconds."},
       "Time": {"type": "string", "format": "date-time"},
       "Error": {
-        "type": "object", "required": ["code", "message", "retryable"],
+        "type": "object", "required": ["code", "message", "retryable", "request_id"],
         "properties": {
           "code": {"type": "string", "description": "`validation_error`, `unauthorized`, `forbidden`, `not_found`, `conflict`, `overloaded`, `not_recorded`, `unsupported_media_type`, `not_implemented`, `not_ready` or `internal_error`."},
           "message": {"type": "string"},
-          "retryable": {"type": "boolean", "description": "True on 503, where the request may be sent again after `Retry-After`."}
+          "retryable": {"type": "boolean", "description": "True on 503, where the request may be sent again after `Retry-After`, and on 500, where it may or may not have taken effect."},
+          "request_id": {"type": "string", "description": "What the server's log knows the request by; also the response's `X-Request-Id` header."}
         }
       },
       "RunStatus": {"enum": ["queued", "running", "awaiting_approval", "paused", "canceled", "succeeded", "failed", "timed_out"]},

@@ -54,7 +54,7 @@ func (s *Server) ingestArtifact(w http.ResponseWriter, r *http.Request) {
 	}
 	a, err := s.Store.GetArtifact(r.Context(), tenantOf(r), aid)
 	if err != nil {
-		writeStoreErr(w, err)
+		writeFailure(w, err)
 		return
 	}
 	if !s.allowSession(w, r, a.SessionID, needWrite) {
@@ -81,14 +81,7 @@ func (s *Server) ingest(w http.ResponseWriter, r *http.Request, sid core.Session
 	src.By = principalOf(r)
 	ids, err := s.Memory.Ingest(r.Context(), tenantOf(r), sid, scope, text, src)
 	if err != nil {
-		status, code := http.StatusInternalServerError, "internal_error"
-		switch {
-		case errors.Is(err, store.ErrInvalidMemory):
-			status, code = http.StatusBadRequest, "validation_error"
-		case errors.Is(err, store.ErrMemoryTooLarge):
-			status, code = http.StatusRequestEntityTooLarge, "validation_error"
-		}
-		writeErr(w, status, code, err.Error())
+		writeFailure(w, err)
 		return
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{"memories": ids, "scope": scope})

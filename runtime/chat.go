@@ -147,7 +147,7 @@ func (o *Orchestrator) postAndStart(ctx context.Context, m HumanMessage) (Posted
 	run := *m.Run
 	run.TenantID, run.SessionID, run.PrincipalID = m.Tenant, m.Session, m.By
 	if _, taken := run.Input["message"]; taken {
-		return PostedMessage{}, errors.New(`input "message" is the posted message; leave it out`)
+		return PostedMessage{}, fmt.Errorf("%w: input \"message\" is the posted message; leave it out", core.ErrInvalid)
 	}
 	run.Input = maps.Clone(run.Input)
 	if run.Input == nil {

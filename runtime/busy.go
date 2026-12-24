@@ -29,7 +29,7 @@ func (o *Orchestrator) checkOnActive(ctx context.Context, in StartRunInput) erro
 		return nil
 	case OnActiveReject:
 	default:
-		return fmt.Errorf("unknown on_active %q", in.OnActive)
+		return fmt.Errorf("%w: unknown on_active %q", core.ErrInvalid, in.OnActive)
 	}
 	runs, err := o.Store.ListRuns(ctx, in.TenantID, in.SessionID)
 	if err != nil {

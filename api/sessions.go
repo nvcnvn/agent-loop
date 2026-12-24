@@ -64,7 +64,7 @@ func (s *Server) createSession(w http.ResponseWriter, r *http.Request) {
 		Project:   req.Project,
 	})
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "internal_error", err.Error())
+		writeFailure(w, err)
 		return
 	}
 	writeJSON(w, http.StatusCreated, createSessionResp{SessionID: id})
@@ -77,7 +77,7 @@ func (s *Server) getSession(w http.ResponseWriter, r *http.Request) {
 	}
 	sess, err := s.Store.GetSession(r.Context(), tenantOf(r), sid)
 	if err != nil {
-		writeStoreErr(w, err)
+		writeFailure(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, sess)
@@ -91,7 +91,7 @@ func (s *Server) listSessions(w http.ResponseWriter, r *http.Request) {
 	}
 	sessions, err := s.Store.ListSessions(r.Context(), id.Tenant, participant)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "internal_error", err.Error())
+		writeFailure(w, err)
 		return
 	}
 	if project := r.URL.Query().Get("project"); project != "" {
@@ -107,7 +107,7 @@ func (s *Server) listMessages(w http.ResponseWriter, r *http.Request) {
 	}
 	messages, err := s.Store.ListMessages(r.Context(), tenantOf(r), sid)
 	if err != nil {
-		writeStoreErr(w, err)
+		writeFailure(w, err)
 		return
 	}
 	messages = slices.DeleteFunc(messages, func(m store.MessageProjection) bool { return !s.visible(r, m.Visibility) })
@@ -143,12 +143,8 @@ func (s *Server) postMessage(w http.ResponseWriter, r *http.Request) {
 	posted, err := s.Orch.PostMessage(r.Context(), runtime.HumanMessage{
 		Tenant: tenant, Session: sid, By: principalOf(r), Role: req.Role, Content: req.Content, To: req.RunID, Run: run,
 	})
-	if req.RunID != "" && errors.Is(err, core.ErrNotFound) {
-		writeNotFound(w)
-		return
-	}
 	if err != nil {
-		writeRunErr(w, err)
+		writeFailure(w, err)
 		return
 	}
 	resp := map[string]any{"event": posted.Event}

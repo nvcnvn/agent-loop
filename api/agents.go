@@ -2,7 +2,6 @@ package api
 
 import (
 	jsonv2 "encoding/json/v2"
-	"errors"
 	"net/http"
 
 	"github.com/nvcnvn/agent-loop/core"
@@ -14,7 +13,7 @@ import (
 func (s *Server) listTenantAgents(w http.ResponseWriter, r *http.Request) {
 	agents, err := s.Orch.ListAgents(r.Context(), tenantOf(r))
 	if err != nil {
-		writeStoreErr(w, err)
+		writeFailure(w, err)
 		return
 	}
 	for i := range agents {
@@ -36,28 +35,20 @@ func (s *Server) putAgent(w http.ResponseWriter, r *http.Request) {
 	}
 	a.Name = r.PathValue("name")
 	version, err := s.Orch.PutAgent(r.Context(), tenantOf(r), a)
-	switch {
-	case errors.Is(err, runtime.ErrInvalidAgent):
-		writeErr(w, http.StatusBadRequest, "validation_error", err.Error())
-	case errors.Is(err, core.ErrConflict):
-		writeErr(w, http.StatusConflict, "conflict", err.Error())
-	case err != nil:
-		writeStoreErr(w, err)
-	default:
-		writeJSON(w, http.StatusOK, map[string]any{"name": a.Name, "version": version})
+	if err != nil {
+		writeFailure(w, err)
+		return
 	}
+	writeJSON(w, http.StatusOK, map[string]any{"name": a.Name, "version": version})
 }
 
 func (s *Server) deleteAgent(w http.ResponseWriter, r *http.Request) {
 	if !allowRole(w, identityOf(r).Role.ManagesAgents()) {
 		return
 	}
-	switch err := s.Orch.DeleteAgent(r.Context(), tenantOf(r), r.PathValue("name")); {
-	case errors.Is(err, core.ErrConflict):
-		writeErr(w, http.StatusConflict, "conflict", err.Error())
-	case err != nil:
-		writeStoreErr(w, err)
-	default:
-		w.WriteHeader(http.StatusNoContent)
+	if err := s.Orch.DeleteAgent(r.Context(), tenantOf(r), r.PathValue("name")); err != nil {
+		writeFailure(w, err)
+		return
 	}
+	w.WriteHeader(http.StatusNoContent)
 }

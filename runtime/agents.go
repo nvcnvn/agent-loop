@@ -16,9 +16,6 @@ import (
 	"github.com/nvcnvn/agent-loop/store"
 )
 
-// ErrInvalidAgent is returned for an agent definition the API cannot store.
-var ErrInvalidAgent = errors.New("invalid agent")
-
 var agentName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$`)
 
 // AgentInfo is an agent a tenant's runs may use: one of Orchestrator.Agents
@@ -192,34 +189,34 @@ func (a Agent) checkParameters() error {
 // name may not be one of Orchestrator.Agents, and its tools and children must exist.
 func (o *Orchestrator) PutAgent(ctx context.Context, tenant core.TenantID, a Agent) (int, error) {
 	if o.Provider == nil {
-		return 0, fmt.Errorf("%w: this server runs no agents defined over the API", ErrInvalidAgent)
+		return 0, fmt.Errorf("%w: this server runs no agents defined over the API", core.ErrInvalid)
 	}
 	if !agentName.MatchString(a.Name) {
-		return 0, fmt.Errorf("%w: a name is 1 to 64 letters, digits, '_', '.' or '-'", ErrInvalidAgent)
+		return 0, fmt.Errorf("%w: a name is 1 to 64 letters, digits, '_', '.' or '-'", core.ErrInvalid)
 	}
 	if _, global := o.Agents[a.Name]; global {
 		return 0, fmt.Errorf("%w: %s is a configured agent", core.ErrConflict, a.Name)
 	}
 	if a.Timeout < 0 || a.MaxToolLoops < 0 {
-		return 0, fmt.Errorf("%w: timeout and max_tool_loops must not be negative", ErrInvalidAgent)
+		return 0, fmt.Errorf("%w: timeout and max_tool_loops must not be negative", core.ErrInvalid)
 	}
 	if _, ok := o.Providers[a.ProviderName]; !ok && a.ProviderName != "" {
-		return 0, fmt.Errorf("%w: unknown provider %q", ErrInvalidAgent, a.ProviderName)
+		return 0, fmt.Errorf("%w: unknown provider %q", core.ErrInvalid, a.ProviderName)
 	}
 	if err := a.checkModel(); err != nil {
-		return 0, fmt.Errorf("%w: %w", ErrInvalidAgent, err)
+		return 0, fmt.Errorf("%w: %w", core.ErrInvalid, err)
 	}
 	if err := a.checkParameters(); err != nil {
-		return 0, fmt.Errorf("%w: %w", ErrInvalidAgent, err)
+		return 0, fmt.Errorf("%w: %w", core.ErrInvalid, err)
 	}
 	for name := range a.Parameters {
 		if !slices.Contains(model.Parameters, name) {
-			return 0, fmt.Errorf("%w: unknown parameter %q; there are %s", ErrInvalidAgent, name, strings.Join(model.Parameters, ", "))
+			return 0, fmt.Errorf("%w: unknown parameter %q; there are %s", core.ErrInvalid, name, strings.Join(model.Parameters, ", "))
 		}
 	}
 	for _, name := range a.Tools {
 		if _, _, ok := o.registryFor(tenant, name); !ok {
-			return 0, fmt.Errorf("%w: unknown tool %q", ErrInvalidAgent, name)
+			return 0, fmt.Errorf("%w: unknown tool %q", core.ErrInvalid, name)
 		}
 	}
 	agents, err := o.agentsFor(ctx, tenant)
@@ -228,7 +225,7 @@ func (o *Orchestrator) PutAgent(ctx context.Context, tenant core.TenantID, a Age
 	}
 	for _, child := range a.Children {
 		if _, ok := agents[child]; !ok && child != a.Name {
-			return 0, fmt.Errorf("%w: unknown child agent %q", ErrInvalidAgent, child)
+			return 0, fmt.Errorf("%w: unknown child agent %q", core.ErrInvalid, child)
 		}
 	}
 	a.Provider = nil

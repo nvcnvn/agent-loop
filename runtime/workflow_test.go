@@ -507,7 +507,7 @@ func TestInputSchemaAndTemplatesCheckedAtStart(t *testing.T) {
 	if _, err := orch.StartRun(ctx, runtime.StartRunInput{SessionID: sid, Template: "greet"}); err == nil || !strings.Contains(err.Error(), "input_schema") {
 		t.Fatalf("input missing a required key: err=%v", err)
 	}
-	if _, err := orch.StartRun(ctx, runtime.StartRunInput{SessionID: sid, Template: "missing"}); !errors.Is(err, core.ErrNotFound) {
+	if _, err := orch.StartRun(ctx, runtime.StartRunInput{SessionID: sid, Template: "missing"}); !errors.Is(err, core.ErrInvalid) {
 		t.Fatalf("unknown template: err=%v", err)
 	}
 	res, err := runWorkflow(t, orch, runtime.StartRunInput{SessionID: sid, Template: "greet", Input: map[string]string{"who": "Ada"}})

@@ -51,7 +51,7 @@ func (s *Server) listApprovals(w http.ResponseWriter, r *http.Request) {
 	}
 	approvals, err := s.Store.ListApprovals(r.Context(), tenantOf(r), f)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "internal_error", err.Error())
+		writeFailure(w, err)
 		return
 	}
 	resp := map[string]any{"approvals": approvals}
@@ -81,21 +81,18 @@ func (s *Server) resolveApproval(w http.ResponseWriter, r *http.Request) {
 	}
 	approval, err := s.Store.GetApproval(r.Context(), tenantOf(r), aid)
 	if err != nil {
-		writeStoreErr(w, err)
+		writeFailure(w, err)
 		return
 	}
 	if _, ok := s.allowRun(w, r, approval.RunID, needWrite); !ok {
 		return
 	}
-	switch err := s.Store.ResolveApproval(r.Context(), tenantOf(r), aid, req.Decision, principalOf(r), req.Payload); {
-	case errors.Is(err, core.ErrNotFound):
-		writeErr(w, http.StatusNotFound, "not_found", err.Error())
-		return
-	case errors.Is(err, core.ErrConflict):
-		writeErr(w, http.StatusConflict, "conflict", "approval is already resolved or expired")
-		return
-	case err != nil:
-		writeErr(w, http.StatusInternalServerError, "internal_error", err.Error())
+	err = s.Store.ResolveApproval(r.Context(), tenantOf(r), aid, req.Decision, principalOf(r), req.Payload)
+	if errors.Is(err, core.ErrConflict) {
+		err = fmt.Errorf("approval is already resolved or expired: %w", err)
+	}
+	if err != nil {
+		writeFailure(w, err)
 		return
 	}
 	w.WriteHeader(http.StatusOK)

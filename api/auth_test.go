@@ -225,8 +225,15 @@ func TestRolesAndSessionMembership(t *testing.T) {
 	call("member", http.MethodGet, sess, "", http.StatusNotFound)
 	call("owner", http.MethodDelete, sess+"/participants/"+string(principal(2)), "", http.StatusNotFound)
 
-	notFound := string(call("member", http.MethodGet, "/v1/sessions/"+core.NewID(), "", http.StatusNotFound))
-	if hidden := string(call("member", http.MethodGet, sess, "", http.StatusNotFound)); hidden != notFound {
+	answer := func(path string) string {
+		var e struct{ Code, Message string }
+		if err := json.Unmarshal(call("member", http.MethodGet, path, "", http.StatusNotFound), &e); err != nil {
+			t.Fatal(err)
+		}
+		return e.Code + ": " + e.Message
+	}
+	notFound := answer("/v1/sessions/" + core.NewID())
+	if hidden := answer(sess); hidden != notFound {
 		t.Fatalf("a session the caller may not see answers %s, a missing one %s", hidden, notFound)
 	}
 	call("member", http.MethodGet, "/v1/runs/not-a-uuid", "", http.StatusNotFound)

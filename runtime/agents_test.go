@@ -32,7 +32,7 @@ func TestTenantDefinedAgents(t *testing.T) {
 		"no model":        {Name: "x", ProviderName: "cheap"},
 		"odd parameter":   {Name: "x", Parameters: map[string]any{"plugins": "web"}},
 	} {
-		if _, err := orch.PutAgent(ctx, core.DefaultTenant, a); !errors.Is(err, runtime.ErrInvalidAgent) && !errors.Is(err, core.ErrConflict) {
+		if _, err := orch.PutAgent(ctx, core.DefaultTenant, a); !errors.Is(err, core.ErrInvalid) && !errors.Is(err, core.ErrConflict) {
 			t.Errorf("%s: err=%v", name, err)
 		}
 	}
@@ -110,7 +110,7 @@ func TestTenantAgentsResumeAndReExecute(t *testing.T) {
 		t.Fatalf("a definition that does not decode broke the tenant: %+v %v", agents, err)
 	}
 	orch.Provider = nil
-	if _, err := orch.PutAgent(ctx, core.DefaultTenant, runtime.Agent{Name: "x"}); !errors.Is(err, runtime.ErrInvalidAgent) {
+	if _, err := orch.PutAgent(ctx, core.DefaultTenant, runtime.Agent{Name: "x"}); !errors.Is(err, core.ErrInvalid) {
 		t.Fatalf("a server without a provider took an agent: %v", err)
 	}
 }
@@ -187,6 +187,9 @@ func TestRunWithoutItsProviderIsRefusedOrFails(t *testing.T) {
 	defer stop()
 	go after.Serve(serving)
 	res, err := after.Wait(ctx, core.DefaultTenant, queued)
+	if err := after.Resume(ctx, core.DefaultTenant, queued, core.DefaultPrincipal, core.Limits{}); !errors.Is(err, core.ErrConflict) {
+		t.Fatal(err)
+	}
 	stop()
 	if down := after.Shutdown(ctx); down != nil {
 		t.Fatal(down)
@@ -234,7 +237,7 @@ func TestParametersAreChecked(t *testing.T) {
 		if err := json.Unmarshal([]byte(params), &a.Parameters); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := o.PutAgent(t.Context(), core.DefaultTenant, a); (err == nil) != ok || !ok && !errors.Is(err, runtime.ErrInvalidAgent) {
+		if _, err := o.PutAgent(t.Context(), core.DefaultTenant, a); (err == nil) != ok || !ok && !errors.Is(err, core.ErrInvalid) {
 			t.Errorf("%s: %v", params, err)
 		}
 		if err := (runtime.Config{Agents: []runtime.Agent{a}}).Validate(); (err == nil) != (ok || a.Parameters["min_p"] != nil) {

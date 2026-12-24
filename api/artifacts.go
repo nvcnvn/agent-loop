@@ -19,7 +19,7 @@ func (s *Server) listArtifacts(w http.ResponseWriter, r *http.Request) {
 	// ponytail: the store reads every artifact's content to list them; add a metadata-only query if runs hold large files.
 	artifacts, err := s.Store.ListRunArtifacts(r.Context(), tenantOf(r), rid)
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "internal_error", err.Error())
+		writeFailure(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"artifacts": artifacts})
@@ -35,7 +35,7 @@ func (s *Server) downloadArtifact(w http.ResponseWriter, r *http.Request) {
 	}
 	a, err := s.Store.GetArtifact(r.Context(), tenantOf(r), aid)
 	if err != nil {
-		writeStoreErr(w, err)
+		writeFailure(w, err)
 		return
 	}
 	if !s.allowSession(w, r, a.SessionID, needRead) {
@@ -62,7 +62,7 @@ func (s *Server) listArtifactVersions(w http.ResponseWriter, r *http.Request) {
 	}
 	a, err := s.Store.GetArtifact(r.Context(), tenantOf(r), aid)
 	if err != nil {
-		writeStoreErr(w, err)
+		writeFailure(w, err)
 		return
 	}
 	if !s.allowSession(w, r, a.SessionID, needRead) {
@@ -70,7 +70,7 @@ func (s *Server) listArtifactVersions(w http.ResponseWriter, r *http.Request) {
 	}
 	versions, err := s.Store.ListArtifactVersions(r.Context(), a.TenantID, a.SessionID, a.Name)
 	if err != nil {
-		writeStoreErr(w, err)
+		writeFailure(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"artifacts": versions})

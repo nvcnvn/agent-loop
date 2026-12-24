@@ -77,7 +77,7 @@ func TestTenantScopedTools(t *testing.T) {
 		t.Fatalf("tool lists: %v / %v", names, orch.ListTools(other))
 	}
 	orch.Provider = prov
-	if _, err := orch.PutAgent(ctx, other, runtime.Agent{Name: "spy", Tools: []string{"crm"}}); !errors.Is(err, runtime.ErrInvalidAgent) {
+	if _, err := orch.PutAgent(ctx, other, runtime.Agent{Name: "spy", Tools: []string{"crm"}}); !errors.Is(err, core.ErrInvalid) {
 		t.Fatalf("another tenant defined an agent with this tenant's tool: %v", err)
 	}
 	if again, err := orch.ReExecute(ctx, core.DefaultTenant, res.RunID, core.SystemPrincipal); err != nil || again.Outputs["s"] != "found Linh" {

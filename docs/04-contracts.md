@@ -25,7 +25,7 @@ principal and role. A server started with `-trust-identity-headers` instead trus
 
 Errors and their codes are in §12. A request body over the server's cap (1 MiB by default)
 answers 413. `POST /v1/runs` and a message post that starts a run take an idempotency key as
-`idempotency_key` or the `Idempotency-Key` header. Run events page by run sequence (`?after=`,
+`idempotency_key` or the `Idempotency-Key` header, at most 1024 bytes. Run events page by run sequence (`?after=`,
 `?limit=`); lists other than events and approvals are not paged.
 
 Approvals: `GET /v1/approvals` lists the caller's tenant's approvals that are still `requested`
@@ -704,8 +704,11 @@ threshold; concurrent tasks wait for the same answer. Without approval the model
 
 ## 12. Error Taxonomy
 
-REST errors are `{"code", "message", "retryable"}`. `retryable` is true on 503, which also sends
-`Retry-After`. The codes:
+REST errors are `{"code", "message", "retryable", "request_id"}`. `retryable` is true on 503, which
+also sends `Retry-After`, and on 500, where the request may or may not have taken effect: an
+idempotency key makes starting a run again safe. `request_id` names the request in the server's
+log, which alone says why it failed with 500. Every response has it as `X-Request-Id`, which a proxy
+may set on the request (up to 64 letters, digits, `.`, `_` and `-`). The codes:
 - `validation_error` (400, or 413 for a body or document over its cap)
 - `unauthorized` (401), `forbidden` (403), `not_found` (404), `conflict` (409)
 - `not_recorded` (422: a run stored before re-execution's records were)

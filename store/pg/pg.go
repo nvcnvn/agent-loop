@@ -94,8 +94,13 @@ func mapErr(err error) error {
 		return core.ErrNotFound
 	}
 	var pgErr *pgconn.PgError
-	if errors.As(err, &pgErr) && pgErr.Code == "23505" { // unique_violation
-		return core.ErrConflict
+	if errors.As(err, &pgErr) {
+		switch pgErr.Code {
+		case "23505": // unique_violation
+			return core.ErrConflict
+		case "22021", "22P02", "22P05": // text that Postgres cannot hold, such as NUL, or that is no UUID or JSON
+			return fmt.Errorf("%w: %w", core.ErrInvalid, err)
+		}
 	}
 	return err
 }
