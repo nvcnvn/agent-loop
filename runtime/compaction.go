@@ -205,7 +205,7 @@ func (o *Orchestrator) compact(ctx context.Context, in StartRunInput, runID core
 		msgs = append(msgs, model.Message{Role: model.RoleSystem, Content: agent.Instructions})
 	}
 	msgs = append(msgs, model.Message{Role: model.RoleUser, Content: b.String()})
-	resp, err := o.modelCall(ctx, in.scope(runID, ""), agent, compactionPurpose, 0, model.ChatRequest{Messages: msgs})
+	resp, err := o.modelCall(ctx, in.scope(runID, ""), agent, compactionPurpose, nil, model.ChatRequest{Messages: msgs})
 	if err != nil {
 		return prev, err
 	}
@@ -270,7 +270,7 @@ func (o *Orchestrator) compactTask(ctx context.Context, in StartRunInput, runID 
 		msgs = append(msgs, model.Message{Role: model.RoleSystem, Content: agent.Instructions})
 	}
 	msgs = append(msgs, model.Message{Role: model.RoleUser, Content: b.String()})
-	resp, err := o.modelCall(ctx, in.scope(runID, taskID), agent, compactionPurpose, 0, model.ChatRequest{Messages: msgs})
+	resp, err := o.modelCall(ctx, in.scope(runID, taskID), agent, compactionPurpose, nil, model.ChatRequest{Messages: msgs})
 	if err != nil {
 		return nil, err
 	}

@@ -1,8 +1,11 @@
 package runtime
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -13,8 +16,8 @@ import (
 )
 
 // modelCall makes one budgeted, traced and recorded model call for agent,
-// filling the request's IDs and model. purpose is empty for a turn of the task.
-func (o *Orchestrator) modelCall(ctx context.Context, at scope, agent Agent, purpose string, heard int64, req model.ChatRequest) (model.ChatResponse, error) {
+// filling the request's IDs and model. t is nil for a call that is no turn of the task but has another purpose.
+func (o *Orchestrator) modelCall(ctx context.Context, at scope, agent Agent, purpose string, t *turn, req model.ChatRequest) (model.ChatResponse, error) {
 	if err := o.checkCost(ctx, at); err != nil {
 		return model.ChatResponse{}, err
 	}
@@ -23,19 +26,24 @@ func (o *Orchestrator) modelCall(ctx context.Context, at scope, agent Agent, pur
 	}
 	at.step = core.StepID(core.NewID())
 	req.TenantID, req.RunID, req.StepID, req.Model, req.Parameters = at.tenant, at.run, at.step, agent.Model, agent.Parameters
-	// ponytail: the whole request is stored per call, so a task's stored history
-	// grows quadratically with its tool loops; store deltas if that ever matters.
 	about := map[string]any{"model": agent.Model, "agent": agent.Name}
-	if heard > 0 {
-		about["heard"] = heard
+	if t != nil && t.heard > 0 {
+		about["heard"] = t.heard
 	}
 	if purpose != "" {
 		about["purpose"] = purpose
 	}
+	stored, err := json.Marshal(t.stored(req))
+	if err != nil {
+		return model.ChatResponse{}, fmt.Errorf("model request: %w", err)
+	}
 	asked := at.event(core.EvModelStarted, core.VisibilityInternal, about)
-	asked.ActorID, asked.HiddenPayload = core.AgentPrincipal(agent.Name), mustJSON(map[string]any{"request": req})
+	asked.ActorID, asked.HiddenPayload = core.AgentPrincipal(agent.Name), stored
 	if err := o.emit(ctx, asked); err != nil {
 		return model.ChatResponse{}, err
+	}
+	if t != nil {
+		t.follows(at.step, req)
 	}
 
 	releaseAgent, err := o.sems.Acquire(ctx, "agent:"+string(agent.tenant)+"/"+agent.Name, o.Concurrency.PerAgent)
@@ -68,6 +76,7 @@ func (o *Orchestrator) modelCall(ctx context.Context, at scope, agent Agent, pur
 	o.Metrics.Add("agentloop_tokens_total", float64(resp.Usage.PromptTokens), "model", agent.Model, "type", "prompt")
 	o.Metrics.Add("agentloop_tokens_total", float64(resp.Usage.CompletionTokens), "model", agent.Model, "type", "completion")
 	o.Metrics.Add("agentloop_cost_units_total", float64(resp.Usage.CostUnits), "model", agent.Model)
+	resp.ToolCalls, resp.Message.ToolCalls = asStored(resp.ToolCalls), asStored(resp.Message.ToolCalls)
 	usage := resp.Usage
 	usage.ModelCalls = 0
 	budgetErr := o.Budget.Commit(at.run, usage)
@@ -78,6 +87,23 @@ func (o *Orchestrator) modelCall(ctx context.Context, at scope, agent Agent, pur
 		return model.ChatResponse{}, err
 	}
 	return resp, budgetErr
+}
+
+// asStored returns tool calls with their inputs as the store gives them back, so that a run that goes on
+// or is re-executed says the same to the model. An input that is no JSON becomes a text, which the model
+// is told is wrong.
+func asStored(calls []model.ToolCall) []model.ToolCall {
+	calls = slices.Clone(calls)
+	for i, c := range calls {
+		if len(bytes.TrimSpace(c.Input)) == 0 {
+			calls[i].Input = json.RawMessage(`{}`)
+		} else if b, err := json.Marshal(c.Input); err == nil {
+			calls[i].Input = b
+		} else {
+			calls[i].Input = mustJSON(string(c.Input))
+		}
+	}
+	return calls
 }
 
 func withoutRaw(r model.ChatResponse) model.ChatResponse {

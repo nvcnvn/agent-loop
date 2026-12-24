@@ -48,7 +48,7 @@ type taskProgress struct {
 	spawned    core.EventID
 	asked      core.StepID          // its last model call
 	replies    int                  // the agent's model calls that completed
-	messages   []model.Message      // the conversation its last model call was asked with
+	request    model.ChatRequest    // of that call
 	reply      *model.ChatResponse  // the answer to it, once it completed
 	heard      int64                // the sequence of the last message to the run in that conversation
 	forgiven   int                  // failed attempts that do not count, as a person resumed the run after them
@@ -379,14 +379,14 @@ func (t *taskProgress) addModelEvent(ev core.Event) error {
 		if p.Agent != t.AgentName || p.Purpose != "" {
 			return nil
 		}
-		var h struct{ Request model.ChatRequest }
-		if err := json.Unmarshal(ev.HiddenPayload, &h); err != nil {
+		request, err := readRequest(ev, t.request)
+		if err != nil {
 			return err
 		}
 		if p.Heard > t.heard {
 			t.heard, t.replies = p.Heard, 0
 		}
-		t.messages, t.reply, t.calls, t.asked = h.Request.Messages, nil, nil, ev.StepID
+		t.request, t.reply, t.calls, t.asked = request, nil, nil, ev.StepID
 		return nil
 	}
 	if ev.StepID != t.asked {

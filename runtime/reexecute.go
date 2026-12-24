@@ -115,7 +115,8 @@ func recordedOutputs(events []core.Event) (*replay, error) {
 		request model.ChatRequest
 		turn    bool
 	}
-	open := map[core.TaskID]core.StepID{} // each task's last turn, until it is answered
+	open := map[core.TaskID]core.StepID{}       // each task's last turn, until it is answered
+	last := map[core.TaskID]model.ChatRequest{} // each task's last turn
 	calls := map[core.StepID]call{}
 	type toolCall struct {
 		step core.StepID
@@ -138,12 +139,6 @@ func recordedOutputs(events []core.Event) (*replay, error) {
 			keys[ev.TaskID] = replayKey(p.Parent, p.Stage, p.Agent, p.Prompt)
 			order = append(order, ev.TaskID)
 		case core.EvModelStarted:
-			var h struct {
-				Request *model.ChatRequest `json:"request"`
-			}
-			if err := json.Unmarshal(ev.HiddenPayload, &h); err != nil || h.Request == nil {
-				return nil, fmt.Errorf("%w: model call %s has no stored request", ErrNotRecorded, ev.StepID)
-			}
 			var p struct{ Purpose string }
 			if err := json.Unmarshal(ev.Payload, &p); err != nil {
 				return nil, fmt.Errorf("model call %s: %w", ev.StepID, err)
@@ -152,9 +147,13 @@ func recordedOutputs(events []core.Event) (*replay, error) {
 			if t == nil {
 				return nil, fmt.Errorf("%w: model call %s belongs to no task", ErrNotRecorded, ev.StepID)
 			}
-			calls[ev.StepID] = call{t, *h.Request, p.Purpose == ""}
+			request, err := readRequest(ev, last[ev.TaskID])
+			if err != nil {
+				return nil, fmt.Errorf("%w: model call %s has no whole request: %w", ErrNotRecorded, ev.StepID, err)
+			}
+			calls[ev.StepID] = call{t, request, p.Purpose == ""}
 			if p.Purpose == "" {
-				open[ev.TaskID] = ev.StepID
+				open[ev.TaskID], last[ev.TaskID] = ev.StepID, request
 			}
 		case core.EvModelCompleted:
 			var h struct {

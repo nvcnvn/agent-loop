@@ -523,10 +523,16 @@ Usage reports prompt, completion and cached tokens. The OpenAI adapter prices th
 ## 7. Replay Contract
 
 A run stores what replaying it needs: its workflow, input, limits and input images; each model
-call's full request (messages, tools, schema, parameters) in `model_call_started.hidden_payload.request`
+call's request (messages, tools, schema, parameters) in the hidden payload of `model_call_started`
 and response in `model_call_completed.hidden_payload.response`; each tool call's input
-(`tool_call_scheduled`) and result (`tool_call_completed`: `output` when it is JSON, also `output_text`
-when encoding it would change it, or `error`); each stage's outputs (`stage_completed`); and the event order.
+(`tool_call_scheduled`) and result (`tool_call_completed`: `output` when it is JSON, also
+`output_text` when encoding it would change it, or `error`); each stage's outputs
+(`stage_completed`); and the event order.
+
+A request is stored whole, as `request`, or as what it adds to an earlier one: `after` is the step
+of the task's model call before, `kept` how many of that call's messages this one begins with, and
+`messages` those that follow; all else is as in that call. So a conversation is stored once, however
+many calls it takes.
 
 Two kinds of replay use them:
 - **Strict replay** (`runtime.Replay`) rebuilds the run's terminal state from its events and checks

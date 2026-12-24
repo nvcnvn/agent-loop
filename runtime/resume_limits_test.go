@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -100,6 +101,19 @@ func TestResumeKeepsCountingToolCalls(t *testing.T) {
 	}
 }
 
+// emptyReplies stores replies as versions before did when a tool call's input was no JSON.
+type emptyReplies struct{ store.Store }
+
+func (s emptyReplies) Commit(ctx context.Context, c store.Change) ([]core.Event, error) {
+	c.Events = slices.Clone(c.Events)
+	for i := range c.Events {
+		if c.Events[i].Type == core.EvModelCompleted {
+			c.Events[i].HiddenPayload = json.RawMessage(`{}`)
+		}
+	}
+	return s.Store.Commit(ctx, c)
+}
+
 func TestResumeForgetsTheCallsOfAReplyItAsksForAgain(t *testing.T) {
 	ctx, cancel := waitCtx()
 	defer cancel()
@@ -110,12 +124,12 @@ func TestResumeForgetsTheCallsOfAReplyItAsksForAgain(t *testing.T) {
 		case len(toolAnswers(req)) > 0:
 			return answer("done")
 		case asked == 1:
-			return callTools(`lookup {bad`) // stored as an empty reply
+			return callTools(`lookup {}`)
 		default:
 			return callTools(`email {}`)
 		}
 	})
-	run := startAndDie(ctx, t, s, 7, reply, e, oneStage("a"))
+	run := startAndDie(ctx, t, emptyReplies{s}, 7, reply, e, oneStage("a"))
 	if res := takeOver(ctx, t, oneAgent(t, s, "second", reply, e), run); res.Status != core.RunSucceeded || e.emails != 1 {
 		t.Fatalf("%d emails: %+v", e.emails, res)
 	}

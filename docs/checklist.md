@@ -32,8 +32,6 @@ S under a day of a person's work, M a few days, L a week or more.
 - [ ] A small `eval` command (M). Run recorded cases several times against a live model, check the end
   state in code, and report success, tokens, cost and time for two configurations side by side, one of
   them a single agent. Whether to add agents then becomes a measurement.
-- [ ] Store a model request once (M, tested). Each call stores the whole conversation again: 30 tool
-  calls with 4 KB inputs stored 2.1 MB. Store what each call added.
 
 ## Waiting for evidence
 

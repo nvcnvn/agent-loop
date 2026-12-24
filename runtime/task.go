@@ -321,9 +321,10 @@ func (o *Orchestrator) agentLoop(ctx context.Context, runID core.RunID, in Start
 	loops := 0
 	var reply *model.ChatResponse // stored but not acted on, or not completely
 	var calls []*callProgress
-	var read int64 // the sequence of the last message to the run that messages holds
-	if prior != nil && prior.messages != nil {
-		messages, reply, calls, loops, read = prior.messages, prior.reply, prior.calls, prior.replies, prior.heard
+	var turn turn
+	if prior != nil && prior.request.Messages != nil {
+		messages, reply, calls, loops, turn.heard = prior.request.Messages, prior.reply, prior.calls, prior.replies, prior.heard
+		turn.follows(prior.asked, prior.request)
 		loopStart = afterPrompt(messages, spec.prompt)
 		if reply != nil {
 			loops--
@@ -405,11 +406,11 @@ func (o *Orchestrator) agentLoop(ctx context.Context, runID core.RunID, in Start
 
 	// hear adds what people wrote to the run meanwhile, after which the agent has all its tool loops again.
 	hear := func() (bool, error) {
-		h, err := o.hear(ctx, at, spec.step, messages, read)
+		h, err := o.hear(ctx, at, spec.step, messages, turn.heard)
 		if err != nil || len(h.turns) == 0 {
 			return false, err
 		}
-		messages, read, loops = append(withoutAnswerNow(messages), h.turns...), h.through, 0
+		messages, turn.heard, loops = append(withoutAnswerNow(messages), h.turns...), h.through, 0
 		return true, nil
 	}
 	// news is hear for an agent that gave out background tasks and has nothing else to do: it waits while they run.
@@ -422,7 +423,7 @@ func (o *Orchestrator) agentLoop(ctx context.Context, runID core.RunID, in Start
 			if more, err := hear(); more || err != nil || idle {
 				return more, err
 			}
-			delegator.wait(ctx, read)
+			delegator.wait(ctx, turn.heard)
 		}
 		return false, nil
 	}
@@ -449,7 +450,7 @@ func (o *Orchestrator) agentLoop(ctx context.Context, runID core.RunID, in Start
 				}
 				tools = nil
 			}
-			answer, err := o.modelCall(ctx, at, agent, "", read, model.ChatRequest{
+			answer, err := o.modelCall(ctx, at, agent, "", &turn, model.ChatRequest{
 				Messages:       messages,
 				Tools:          tools,
 				ResponseSchema: spec.rawSchema,
