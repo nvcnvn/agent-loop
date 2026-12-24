@@ -46,8 +46,6 @@ found in the code. Sizes: S under a day of a person's work, M a few days, L a we
   with a partial index.
 - [ ] Hand runs over at a step boundary on shutdown (S, read). Shutdown waits for whole runs, then cuts
   off calls that are already paid for. Stop each run after its current model call or tool batch.
-- [ ] Ping the `LISTEN` connection, with a timeout (S, read). If it goes silent without an error, events
-  and approvals arrive only through the 5-second recheck and nothing reports it.
 
 ### 3. Steer a run that is going
 

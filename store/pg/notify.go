@@ -17,11 +17,14 @@ const (
 	approvalsChannel = "agentloop_approvals"
 )
 
-// notifier holds one connection, outside the pool, that LISTENs on both
+// notifier holds one connection, outside the pool, that LISTENs on the
 // channels from the first watch until Close, and wakes the watchers of each
 // notification's key.
 type notifier struct {
-	pool    *pgxpool.Pool // only its connection config is used
+	pool *pgxpool.Pool // only its connection config is used
+	// pingAfter is how long the connection may be silent before it must answer a ping, in the same time.
+	pingAfter time.Duration
+
 	start   sync.Once
 	stop    context.CancelFunc
 	stopped chan struct{}
@@ -31,7 +34,7 @@ type notifier struct {
 }
 
 func newNotifier(pool *pgxpool.Pool) *notifier {
-	return &notifier{pool: pool, watchers: map[string]map[chan struct{}]struct{}{}}
+	return &notifier{pool: pool, pingAfter: 20 * time.Second, watchers: map[string]map[chan struct{}]struct{}{}}
 }
 
 // watch returns a channel that receives a signal whenever channel is notified
@@ -102,22 +105,41 @@ func (n *notifier) listen(ctx context.Context) {
 }
 
 func (n *notifier) listenOnce(ctx context.Context) error {
-	conn, err := pgx.ConnectConfig(ctx, n.pool.Config().ConnConfig.Copy())
+	connecting, cancel := context.WithTimeout(ctx, n.pingAfter)
+	defer cancel()
+	conn, err := pgx.ConnectConfig(connecting, n.pool.Config().ConnConfig.Copy())
 	if err != nil {
 		return err
 	}
 	defer conn.Close(context.Background())
-	if _, err := conn.Exec(ctx, "LISTEN "+pgx.Identifier{eventsChannel}.Sanitize()+"; LISTEN "+pgx.Identifier{approvalsChannel}.Sanitize()); err != nil {
-		return err
+	for _, channel := range []string{eventsChannel, approvalsChannel} {
+		if _, err := conn.Exec(connecting, "LISTEN "+pgx.Identifier{channel}.Sanitize()); err != nil {
+			return err
+		}
 	}
 	n.wakeAll()
 	for {
-		note, err := conn.WaitForNotification(ctx)
+		quiet, cancel := context.WithTimeout(ctx, n.pingAfter)
+		note, err := conn.WaitForNotification(quiet)
+		cancel()
+		if err != nil && ctx.Err() == nil && quiet.Err() != nil {
+			err = ping(ctx, conn, n.pingAfter)
+			if err == nil {
+				continue
+			}
+		}
 		if err != nil {
 			return err
 		}
 		n.wake(note.Channel + ":" + note.Payload)
 	}
+}
+
+// ping finds out whether a connection that has been silent still works; a dead one gives no error by itself.
+func ping(ctx context.Context, conn *pgx.Conn, timeout time.Duration) error {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	return conn.Ping(ctx)
 }
 
 func (n *notifier) close() {
