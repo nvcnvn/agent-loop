@@ -15,6 +15,7 @@ import (
 
 	"github.com/nvcnvn/agent-loop/core"
 	"github.com/nvcnvn/agent-loop/model"
+	"github.com/nvcnvn/agent-loop/policy"
 	"github.com/nvcnvn/agent-loop/runtime"
 	"github.com/nvcnvn/agent-loop/store"
 	"github.com/nvcnvn/agent-loop/tool"
@@ -283,4 +284,40 @@ func TestReExecuteARunRecordedBeforeTasksHadAPlace(t *testing.T) {
 		t.Fatal(err)
 	}
 	reExecutedAlike(ctx, t, o, run)
+}
+
+// Acceptance: §Re-execution – the loops the original was allowed do not stop its copy.
+func TestReExecuteGoesByTheLoopsOfTheOriginal(t *testing.T) {
+	ctx, cancel := waitCtx()
+	defer cancel()
+	same := func(times int) replyFunc {
+		return func(req model.ChatRequest) model.ChatResponse {
+			if len(toolAnswers(req)) < times {
+				return callTools(`lookup {}`)
+			}
+			return answer("done")
+		}
+	}
+	for name, configure := range map[string]func(*runtime.Orchestrator){
+		"patient":  func(o *runtime.Orchestrator) { o.LoopDet = policy.NewLoopDetector(100) },
+		"approved": func(o *runtime.Orchestrator) { o.LoopResponse = runtime.LoopApprove },
+	} {
+		s := store.NewMemStore()
+		o := oneAgent(t, s, "o", same(8), newEffects())
+		configure(o)
+		a := o.Agents["a"]
+		a.MaxToolLoops = 20
+		o.Agents["a"] = a
+		run := startRun(ctx, t, s, o, oneStage("a"), core.Limits{})
+		if name == "approved" {
+			id := awaitApprovalRequest(t, s, run)
+			if err := s.ResolveApproval(ctx, core.DefaultTenant, id, "approved", core.DefaultPrincipal, nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if res, err := o.Wait(ctx, core.DefaultTenant, run); err != nil || res.Status != core.RunSucceeded {
+			t.Fatalf("%s: %+v %v", name, res, err)
+		}
+		reExecutedAlike(ctx, t, o, run)
+	}
 }

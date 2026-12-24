@@ -61,6 +61,10 @@ func (o *Orchestrator) openLoops(ctx context.Context, at scope) error {
 // onLoop records a detected loop, with detail, and answers it as LoopResponse
 // says; nil lets the run carry on, with what the detector saw under key forgotten.
 func (o *Orchestrator) onLoop(ctx context.Context, at scope, key string, detail map[string]any, err error) error {
+	if o.replay != nil && o.replay.succeeded { // someone let the original carry on, or a new process, which forgets
+		o.LoopDet.Clear(at.run, key)
+		return nil
+	}
 	response := cmp.Or(o.LoopResponse, LoopFail)
 	_ = o.emit(ctx, at.event(core.EvSystem, core.VisibilityAudit,
 		withFields(detail, map[string]any{"event": loopDetected, "error": err.Error(), "response": response})))

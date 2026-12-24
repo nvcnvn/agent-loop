@@ -43,6 +43,7 @@ func (o *Orchestrator) ReExecute(ctx context.Context, tenant core.TenantID, runI
 	if err != nil {
 		return Result{}, err
 	}
+	recorded.succeeded = run.Status == core.RunSucceeded
 
 	in := StartRunInput{TenantID: tenant, PrincipalID: by, Limits: run.Limits, parent: runID}
 	if err := json.Unmarshal(run.Workflow, &in.Workflow); err != nil {
@@ -87,6 +88,7 @@ type replay struct {
 	mu        sync.Mutex
 	unread    map[string][]*taskReplay    // the original's tasks nobody follows yet, per replayKey, oldest first
 	following map[core.TaskID]*taskReplay // per task of the copy; "" is the run's own
+	succeeded bool                        // the original, whatever loops were detected in it
 }
 
 // taskReplay is what a task of the original recorded.
@@ -328,6 +330,7 @@ func (o *Orchestrator) replayOrchestrator(recorded *replay) (*Orchestrator, erro
 	c.Owner, c.Lease = o.Owner+"/replay/"+core.NewID(), o.Lease
 	c.Workflows, c.MaxLimits, c.MaxHistoryMessages, c.Concurrency, c.Compaction = o.Workflows, o.MaxLimits, o.MaxHistoryMessages, o.Concurrency, o.Compaction
 	c.Policy, c.TenantPolicies, c.TenantTools, c.skipApprovals = o.Policy, o.TenantPolicies, tenantTools, true
+	c.LoopDet, c.MaxArtifactBytes = o.LoopDet, o.MaxArtifactBytes
 	c.Log, c.Tracer = o.Log, o.Tracer
 	return c, nil
 }
