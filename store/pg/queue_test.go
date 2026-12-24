@@ -52,10 +52,10 @@ func TestPg_ProcessThatGoesSilentWhileClaimingHoldsUpNobody(t *testing.T) {
 		var left atomic.Int32
 		left.Store(1000)
 		dial := cfg.ConnConfig.DialFunc
-		var conns []net.Conn
+		conns := make(chan net.Conn, 100)
 		cfg.ConnConfig.DialFunc = func(ctx context.Context, network, addr string) (net.Conn, error) {
 			c, err := dial(ctx, network, addr)
-			conns = append(conns, c)
+			conns <- c
 			return cutOff{c, &left}, err
 		}
 		cfg.MaxConns = 1
@@ -77,8 +77,8 @@ func TestPg_ProcessThatGoesSilentWhileClaimingHoldsUpNobody(t *testing.T) {
 		}
 		end()
 		stop()
-		for _, c := range conns {
-			_ = c.Close()
+		for range len(conns) {
+			_ = (<-conns).Close()
 		}
 	}
 }
