@@ -344,7 +344,9 @@ but not lift them, and a `default` above `max` is capped to it.
 
 - `model` defaults to the server's model, and every agent uses the server's provider.
 - `tools` lists registry tools the agent may call; `max_tool_loops` (default 4) caps its model calls
-  per task; `timeout` bounds each task attempt.
+  per task; `timeout` bounds each task attempt. An agent still calling tools at the cap gets one more
+  call, without tools, to answer with what it has; that answer's `agent_message_created` has
+  `"partial": true`.
 - An agent with `"ask_human": true` gets a built-in `ask_human` tool taking `{"question"}`. The run
   waits for an approval whose `request` is `{"gate": "input", "question"}`; the next message posted
   to the session answers it, and the agent gets `{"answer": "<message>"}`. An approval resolved

@@ -40,6 +40,8 @@
 3. Test `fail_fast`, `wait_all`, `quorum` (`TestParallelStageQuorum`), and `best_effort` fan-in
    policies.
 4. Exhaust per-workflow concurrency and verify excess tasks wait rather than start.
+5. An agent still calling tools at its `max_tool_loops` answers with what it has, once, also when its
+   process dies meanwhile (`TestAgentOutOfToolLoopsAnswersWithWhatItHas`).
 
 ## Tool Calling
 

@@ -23,7 +23,7 @@ func TestResumeKeepsCountingToolLoops(t *testing.T) {
 		lookups   int
 		succeeds  bool
 		wantCalls int32
-	}{{"enough", 1, true, 2}, {"too few", 9, false, 2}} {
+	}{{"enough", 1, true, 2}, {"too few", 9, false, 3}} {
 		for left := 4; left < 12; left++ {
 			t.Run(fmt.Sprintf("%s, dying after %d writes", tc.name, left), func(t *testing.T) {
 				ctx, cancel := waitCtx()
@@ -69,8 +69,8 @@ func TestResumeKeepsCountingToolLoops(t *testing.T) {
 				if err := second.Resume(ctx, core.DefaultTenant, run, core.DefaultPrincipal); err != nil {
 					t.Fatal(err)
 				}
-				if _, _ = second.Wait(ctx, core.DefaultTenant, run); stored.Load() != 4 {
-					t.Fatalf("a person resumed the failed run and it made %d model calls in all, want 2 more", stored.Load())
+				if _, _ = second.Wait(ctx, core.DefaultTenant, run); stored.Load() != 6 {
+					t.Fatalf("a person resumed the failed run and it made %d model calls in all, want 3 more", stored.Load())
 				}
 			})
 		}

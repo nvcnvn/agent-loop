@@ -405,7 +405,17 @@ func (o *Orchestrator) agentLoop(ctx context.Context, runID core.RunID, in Start
 		}
 	}
 
-	for ; loops < agent.MaxToolLoops; loops++ {
+	for ; loops <= agent.MaxToolLoops; loops++ {
+		last, tools := loops == agent.MaxToolLoops, toolSpecs
+		if last && reply == nil {
+			switch end := messages[len(messages)-1]; {
+			case end.Role == model.RoleTool:
+				messages = append(messages, model.Message{Role: model.RoleUser, Content: answerNow})
+			case end.Content != answerNow: // the calls went into answers that did not match the schema
+				return "", exceededLoops(agent)
+			}
+			tools = nil
+		}
 		if err := o.betweenSteps(ctx, runID); err != nil {
 			return "", err
 		}
@@ -416,7 +426,7 @@ func (o *Orchestrator) agentLoop(ctx context.Context, runID core.RunID, in Start
 			}
 			answer, err := o.modelCall(ctx, at, agent, "", model.ChatRequest{
 				Messages:       messages,
-				Tools:          toolSpecs,
+				Tools:          tools,
 				ResponseSchema: spec.rawSchema,
 			})
 			if err != nil {
@@ -428,6 +438,9 @@ func (o *Orchestrator) agentLoop(ctx context.Context, runID core.RunID, in Start
 		reply, calls = nil, nil
 		messages = append(messages, resp.Message)
 		if len(resp.ToolCalls) > 0 {
+			if last {
+				return "", exceededLoops(agent)
+			}
 			if err := o.betweenSteps(ctx, runID); err != nil {
 				return "", err
 			}
@@ -455,9 +468,16 @@ func (o *Orchestrator) agentLoop(ctx context.Context, runID core.RunID, in Start
 				continue
 			}
 		}
-		return content, o.completeTask(ctx, at, agent.Name, content)
+		return content, o.completeTask(ctx, at, agent.Name, content, last)
 	}
-	return "", fmt.Errorf("agent %s exceeded MaxToolLoops=%d", agent.Name, agent.MaxToolLoops)
+	return "", exceededLoops(agent)
+}
+
+// answerNow asks an agent that used up its MaxToolLoops for what it has, in one more model call without tools.
+const answerNow = "You cannot call tools anymore. Answer now with what you have found out, and say what is missing."
+
+func exceededLoops(agent Agent) error {
+	return fmt.Errorf("agent %s exceeded MaxToolLoops=%d", agent.Name, agent.MaxToolLoops)
 }
 
 // afterPrompt returns the index after the message holding a task's prompt.
@@ -470,16 +490,20 @@ func afterPrompt(messages []model.Message, prompt string) int {
 	return len(messages)
 }
 
-func (o *Orchestrator) completeTask(ctx context.Context, at scope, agent, content string) error {
+func (o *Orchestrator) completeTask(ctx context.Context, at scope, agent, content string, partial bool) error {
+	output, answer, completed := map[string]any{"content": content}, map[string]any{"agent": agent, "content": content}, map[string]any{"agent": agent}
+	if partial {
+		output["partial"], answer["partial"], completed["partial"] = true, true, true
+	}
 	return o.commit(ctx, store.Change{
 		RunID: at.run,
-		Tasks: []store.Task{{ID: at.task, TenantID: at.tenant, RunID: at.run, Status: core.TaskCompleted, Output: mustJSON(map[string]any{"content": content})}},
+		Tasks: []store.Task{{ID: at.task, TenantID: at.tenant, RunID: at.run, Status: core.TaskCompleted, Output: mustJSON(output)}},
 		Messages: []store.MessageProjection{{
 			SessionID: at.session, RunID: at.run, Role: "assistant:" + agent, Visibility: core.VisibilityPublic, Content: content,
 		}},
 		Events: []core.Event{
-			at.event(core.EvAgentMessage, core.VisibilityPublic, map[string]any{"agent": agent, "content": content}),
-			at.event(core.EvTaskCompleted, core.VisibilityInternal, map[string]any{"agent": agent}),
+			at.event(core.EvAgentMessage, core.VisibilityPublic, answer),
+			at.event(core.EvTaskCompleted, core.VisibilityInternal, completed),
 		},
 	})
 }
