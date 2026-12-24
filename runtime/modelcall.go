@@ -22,7 +22,7 @@ func (o *Orchestrator) modelCall(ctx context.Context, at scope, agent Agent, pur
 		return model.ChatResponse{}, err
 	}
 	at.step = core.StepID(core.NewID())
-	req.TenantID, req.RunID, req.StepID, req.Model = at.tenant, at.run, at.step, agent.Model
+	req.TenantID, req.RunID, req.StepID, req.Model, req.Parameters = at.tenant, at.run, at.step, agent.Model, agent.Parameters
 	// ponytail: the whole request is stored per call, so a task's stored history
 	// grows quadratically with its tool loops; store deltas if that ever matters.
 	about := map[string]any{"model": agent.Model, "agent": agent.Name}

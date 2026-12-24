@@ -76,7 +76,9 @@ type Orchestrator struct {
 	Agents         map[string]Agent
 	// Provider and Model run the agents tenants define over the API; Model unless the agent names one.
 	Provider model.Provider
-	Model    string
+	// Providers are more endpoints, which agents pick by name.
+	Providers map[string]model.Provider
+	Model     string
 	// Workflows are the named workflow templates a run can start by name.
 	Workflows map[string]Workflow
 	Policy    policy.ToolPolicy
@@ -279,7 +281,7 @@ func (o *Orchestrator) prepareRun(ctx context.Context, in *StartRunInput) (core.
 	if err != nil {
 		return "", err
 	}
-	if err := p.checkInput(in.Input); err != nil {
+	if err := errors.Join(checkProviders(*in), p.checkInput(in.Input)); err != nil {
 		return "", err
 	}
 	for _, stage := range in.Workflow.Stages {
@@ -339,7 +341,7 @@ func (o *Orchestrator) createRun(ctx context.Context, in StartRunInput, change s
 		ParentRunID:    in.parent,
 		StartedBy:      in.PrincipalID,
 		Workflow:       workflow,
-		Agents:         agentsToStore(in),
+		Agents:         mustJSON(reachable(in)),
 		Input:          input,
 		InTurn:         in.OnActive == OnActiveEnqueue || in.OnActive == OnActiveInterrupt,
 	}

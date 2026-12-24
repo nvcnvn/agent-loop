@@ -24,11 +24,9 @@ import (
 	"fmt"
 	"log/slog"
 	"maps"
-	"net/http"
 	"os"
 	"os/signal"
 	"slices"
-	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -108,14 +106,15 @@ func main() {
 		tenantTools[tenant] = tool.NewRegistry()
 		mcpClients = append(mcpClients, connectMCP(tenant, servers, tenantTools[tenant])...)
 	}
-	for i := range cfg.Agents {
-		cfg.Agents[i].Provider = prov
-		if cfg.Agents[i].Model == "" {
-			cfg.Agents[i].Model = modelName
-		}
+	providers, err := openProviders(cfg.Providers, redactor)
+	if err != nil {
+		fatal("config providers", err)
+	}
+	if err := cfg.useProviders(prov, modelName, providers); err != nil {
+		fatal("config", err)
 	}
 	orch := runtime.NewOrchestrator(persistence, reg, cfg.Agents)
-	orch.Provider, orch.Model = prov, modelName
+	orch.Provider, orch.Providers, orch.Model = prov, providers, modelName
 	cfg.Apply(orch)
 	orch.TenantTools = tenantTools
 	orch.Redactor, orch.Secrets = redactor, toolSecrets()
@@ -170,7 +169,9 @@ func main() {
 // servers whose tools are registered next to the builtin ones.
 type fileConfig struct {
 	runtime.Config
-	MCPServers []mcp.Server `json:"mcp_servers,omitempty"`
+	// Providers are model endpoints, by the name agents pick them with, next to the one the environment names.
+	Providers  map[string]providerConfig `json:"providers,omitempty"`
+	MCPServers []mcp.Server              `json:"mcp_servers,omitempty"`
 	// TenantMCPServers are MCP servers whose tools only the tenant's runs see.
 	TenantMCPServers map[core.TenantID][]mcp.Server `json:"tenant_mcp_servers,omitempty"`
 	// Visibility replaces, for each role it lists, the event visibilities that role reads.
@@ -347,35 +348,4 @@ func registerMemory(reg *tool.Registry, s store.Store) *memory.Tools {
 	}
 	slog.Info("memory tools enabled", "embed_model", t.Model, "write_scope", cmp.Or(t.WriteScope, store.MemorySession))
 	return &t
-}
-
-func openProvider() (model.Provider, string) {
-	if name := os.Getenv("LLM_MODEL"); name != "" && os.Getenv("LLM_BASE_URL") != "" {
-		p := openai.New(os.Getenv("LLM_BASE_URL"), os.Getenv("LLM_API_KEY"))
-		if raw := os.Getenv("LLM_PRICE"); raw != "" {
-			if _, err := fmt.Sscanf(raw, "%g,%g,%g", &p.Price.Input, &p.Price.CachedInput, &p.Price.Output); err != nil {
-				fatal("invalid LLM_PRICE, want input,cached_input,output per million tokens", err)
-			}
-		}
-		slog.Info("using OpenAI-compatible endpoint", "model", name, "base_url", p.BaseURL)
-		return model.WithRetry(p), name
-	}
-	modelName := os.Getenv("OLLAMA_MODEL")
-	if modelName == "" {
-		return model.NewMockProvider(model.MockResponse{Content: "Hello from agent-loop!"}), "mock"
-	}
-	baseURL := os.Getenv("OLLAMA_BASE_URL")
-	if baseURL == "" {
-		baseURL = os.Getenv("OLLAMA_URL")
-	}
-	timeout := 60 * time.Second
-	if raw := os.Getenv("OLLAMA_TIMEOUT_SECONDS"); raw != "" {
-		seconds, err := strconv.Atoi(raw)
-		if err != nil || seconds <= 0 {
-			fatal("invalid OLLAMA_TIMEOUT_SECONDS", fmt.Errorf("%q", raw))
-		}
-		timeout = time.Duration(seconds) * time.Second
-	}
-	slog.Info("using Ollama", "model", modelName, "timeout", timeout)
-	return model.WithRetry(ollama.New(baseURL, &http.Client{Timeout: timeout})), modelName
 }

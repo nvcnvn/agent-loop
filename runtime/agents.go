@@ -5,10 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"regexp"
+	"slices"
 	"sort"
+	"strings"
 
 	"github.com/nvcnvn/agent-loop/core"
+	"github.com/nvcnvn/agent-loop/model"
 	"github.com/nvcnvn/agent-loop/store"
 )
 
@@ -26,8 +30,8 @@ type AgentInfo struct {
 }
 
 // agentsFor returns the agents a tenant's runs use: Orchestrator.Agents and
-// the tenant's own, which run on Orchestrator.Provider and, unless they name
-// one, Orchestrator.Model.
+// the tenant's own, which run on Orchestrator.Provider and
+// Orchestrator.Model unless they name others.
 func (o *Orchestrator) agentsFor(ctx context.Context, tenant core.TenantID) (map[string]Agent, error) {
 	infos, err := o.ListAgents(ctx, tenant)
 	if err != nil {
@@ -40,8 +44,8 @@ func (o *Orchestrator) agentsFor(ctx context.Context, tenant core.TenantID) (map
 	return out, nil
 }
 
-// agentsToStore is the JSON of the agents the workflow of in can reach, by name.
-func agentsToStore(in StartRunInput) json.RawMessage {
+// reachable returns the agents the workflow of in can use, by name.
+func reachable(in StartRunInput) map[string]Agent {
 	reached := map[string]Agent{}
 	var reach func(name string)
 	reach = func(name string) {
@@ -59,7 +63,17 @@ func agentsToStore(in StartRunInput) json.RawMessage {
 			reach(step.Name)
 		}
 	}
-	return mustJSON(reached)
+	return reached
+}
+
+// checkProviders refuses a run with an agent whose provider this process does not have, or not anymore.
+func checkProviders(in StartRunInput) error {
+	for name, a := range reachable(in) {
+		if a.Provider == nil {
+			return fmt.Errorf("agent %q: no provider %q", name, a.ProviderName)
+		}
+	}
+	return nil
 }
 
 // storedAgents returns the agents a run started with, on the providers they
@@ -70,26 +84,39 @@ func (o *Orchestrator) storedAgents(ctx context.Context, run store.Run) (map[str
 	}
 	var agents map[string]Agent
 	if err := json.Unmarshal(run.Agents, &agents); err != nil {
-		return nil, fmt.Errorf("stored agents: %w", err)
+		return nil, fmt.Errorf("%w: stored agents: %w", errNotExecutable, err)
 	}
 	for name, a := range agents {
-		if configured, ok := o.Agents[name]; ok {
-			a.Provider = configured.Provider
-		} else {
-			a.Provider, a.tenant = o.Provider, run.TenantID
+		if _, configured := o.Agents[name]; !configured {
+			a.tenant = run.TenantID
 		}
-		if a.Provider == nil {
-			return nil, fmt.Errorf("agent %s: this process has no provider to run it", name)
-		}
+		a.Provider = o.providerOf(a)
 		agents[name] = a
 	}
 	return agents, nil
+}
+
+// providerOf returns the provider this process has now for an agent stored without it.
+func (o *Orchestrator) providerOf(a Agent) model.Provider {
+	if o.replay != nil {
+		return o.Provider
+	}
+	if a.ProviderName != "" {
+		return o.Providers[a.ProviderName]
+	}
+	if configured, ok := o.Agents[a.Name]; ok && configured.ProviderName == "" && configured.Provider != nil {
+		return configured.Provider
+	}
+	return o.Provider
 }
 
 // ListAgents lists the agents a tenant's runs may use, by name.
 func (o *Orchestrator) ListAgents(ctx context.Context, tenant core.TenantID) ([]AgentInfo, error) {
 	out := make([]AgentInfo, 0, len(o.Agents))
 	for _, a := range o.Agents {
+		if a.Provider == nil {
+			a.Provider = o.providerOf(a)
+		}
 		out = append(out, AgentInfo{Agent: a, Source: "config"})
 	}
 	stored, err := o.Store.ListAgents(ctx, tenant)
@@ -106,7 +133,7 @@ func (o *Orchestrator) ListAgents(ctx context.Context, tenant core.TenantID) ([]
 			continue
 		}
 		a.Name, a.tenant = d.Name, tenant
-		a.Provider = o.Provider
+		a.Provider = o.providerOf(a)
 		if a.Model == "" {
 			a.Model = o.Model
 		}
@@ -117,6 +144,48 @@ func (o *Orchestrator) ListAgents(ctx context.Context, tenant core.TenantID) ([]
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out, nil
+}
+
+// checkModel refuses an agent on a named provider without a model, as the server's default model is on another.
+func (a Agent) checkModel() error {
+	if a.ProviderName != "" && a.Model == "" {
+		return errors.New("an agent that names a provider needs a model")
+	}
+	return nil
+}
+
+// requestFields are the parts of a request that a provider fills from other fields than ChatRequest.Parameters.
+var requestFields = []string{"model", "messages", "tools", "tool_choice", "stream", "stream_options", "response_format"}
+
+func (a Agent) checkParameters() error {
+	for name, v := range a.Parameters {
+		raw, err := json.Marshal(v)
+		if err == nil {
+			err = json.Unmarshal(raw, &v) // a number may be of any type in Go
+		}
+		if err != nil {
+			return fmt.Errorf("parameter %q: %w", name, err)
+		}
+		if slices.Contains(requestFields, name) {
+			return fmt.Errorf("%q is not a parameter", name)
+		}
+		number, isNumber := v.(float64)
+		ok, want := true, ""
+		switch name {
+		case "temperature", "top_p":
+			ok, want = isNumber, "a number"
+		case "max_tokens", "seed":
+			ok, want = isNumber && number == math.Trunc(number), "a whole number"
+		case "stop":
+			_, isText := v.(string)
+			list, isList := v.([]any)
+			ok, want = isText || isList && !slices.ContainsFunc(list, func(s any) bool { _, isText := s.(string); return !isText }), "a text or a list of texts"
+		}
+		if !ok {
+			return fmt.Errorf("parameter %q must be %s", name, want)
+		}
+	}
+	return nil
 }
 
 // PutAgent creates or replaces a tenant's agent and returns its version. Its
@@ -133,6 +202,20 @@ func (o *Orchestrator) PutAgent(ctx context.Context, tenant core.TenantID, a Age
 	}
 	if a.Timeout < 0 || a.MaxToolLoops < 0 {
 		return 0, fmt.Errorf("%w: timeout and max_tool_loops must not be negative", ErrInvalidAgent)
+	}
+	if _, ok := o.Providers[a.ProviderName]; !ok && a.ProviderName != "" {
+		return 0, fmt.Errorf("%w: unknown provider %q", ErrInvalidAgent, a.ProviderName)
+	}
+	if err := a.checkModel(); err != nil {
+		return 0, fmt.Errorf("%w: %w", ErrInvalidAgent, err)
+	}
+	if err := a.checkParameters(); err != nil {
+		return 0, fmt.Errorf("%w: %w", ErrInvalidAgent, err)
+	}
+	for name := range a.Parameters {
+		if !slices.Contains(model.Parameters, name) {
+			return 0, fmt.Errorf("%w: unknown parameter %q; there are %s", ErrInvalidAgent, name, strings.Join(model.Parameters, ", "))
+		}
 	}
 	for _, name := range a.Tools {
 		if _, _, ok := o.registryFor(tenant, name); !ok {

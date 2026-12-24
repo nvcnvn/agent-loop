@@ -56,6 +56,9 @@ type ToolCall struct {
 	Input json.RawMessage `json:"input"`
 }
 
+// Parameters are the names in ChatRequest.Parameters that every provider knows.
+var Parameters = []string{"temperature", "top_p", "max_tokens", "seed", "stop"}
+
 // ChatRequest is the unified chat completion request.
 type ChatRequest struct {
 	TenantID       core.TenantID   `json:"tenant_id,omitempty"`
@@ -66,8 +69,8 @@ type ChatRequest struct {
 	Tools          []ToolSpec      `json:"tools,omitempty"`
 	ToolCallMode   string          `json:"tool_call_mode,omitempty"` // "auto" | "required" | "none"
 	ResponseSchema json.RawMessage `json:"response_schema,omitempty"`
-	// Parameters uses canonical names (temperature, top_p, max_tokens, seed,
-	// stop) that each provider maps to its own; Ollama passes others through.
+	// Parameters are sampling settings under the names of Parameters, which each
+	// provider maps to its own, or the endpoint's own, which go through as they are.
 	Parameters     map[string]any `json:"parameters,omitempty"`
 	IdempotencyKey string         `json:"idempotency_key,omitempty"`
 }

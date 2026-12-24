@@ -10,7 +10,7 @@ import (
 )
 
 // listTenantAgents lists the agents the caller's runs may use; only admins
-// and operators see their instructions.
+// and operators see their instructions, provider and parameters.
 func (s *Server) listTenantAgents(w http.ResponseWriter, r *http.Request) {
 	agents, err := s.Orch.ListAgents(r.Context(), tenantOf(r))
 	if err != nil {
@@ -19,7 +19,7 @@ func (s *Server) listTenantAgents(w http.ResponseWriter, r *http.Request) {
 	}
 	for i := range agents {
 		if !identityOf(r).Role.Operates() || agents[i].Source == "config" && !s.Debug {
-			agents[i].Instructions = ""
+			agents[i].Instructions, agents[i].ProviderName, agents[i].Parameters = "", "", nil
 		}
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"agents": agents})

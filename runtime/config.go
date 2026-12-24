@@ -166,6 +166,9 @@ func (c Config) Validate() error {
 		if a.Timeout < 0 || a.MaxToolLoops < 0 {
 			return fmt.Errorf("agent %q: timeout and max_tool_loops must not be negative", a.Name)
 		}
+		if err := errors.Join(a.checkModel(), a.checkParameters()); err != nil {
+			return fmt.Errorf("agent %q: %w", a.Name, err)
+		}
 		agents[a.Name] = a
 	}
 	for _, a := range c.Agents {

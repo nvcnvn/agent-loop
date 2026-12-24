@@ -28,8 +28,12 @@ type Agent struct {
 	Instructions string         `json:"instructions,omitempty"`
 	Model        string         `json:"model,omitempty"` // provider model name
 	Provider     model.Provider `json:"-"`
-	Tools        []string       `json:"tools,omitempty"`    // tool names from the tool registry the agent may call
-	Children     []string       `json:"children,omitempty"` // agents it may hand tasks to with the delegate tool
+	// ProviderName is the one of Orchestrator.Providers the model is on; empty for the server's default.
+	ProviderName string `json:"provider,omitempty"`
+	// Parameters go with each of the agent's model calls; see model.ChatRequest.
+	Parameters map[string]any `json:"parameters,omitempty"`
+	Tools      []string       `json:"tools,omitempty"`    // tool names from the tool registry the agent may call
+	Children   []string       `json:"children,omitempty"` // agents it may hand tasks to with the delegate tool
 	// Background lets the agent delegate tasks without waiting for their answers, which then come as messages.
 	Background   bool `json:"background,omitempty"`
 	MaxToolLoops int  `json:"max_tool_loops,omitempty"`

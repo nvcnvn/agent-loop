@@ -101,7 +101,7 @@ func TestEncodeRequest(t *testing.T) {
 		Tools:          []model.ToolSpec{{Name: "math.add", Description: "sum", InputSchema: json.RawMessage(`{"type":"object"}`)}},
 		ToolCallMode:   "auto",
 		ResponseSchema: json.RawMessage(`{"type":"object"}`),
-		Parameters:     map[string]any{"max_tokens": 5, "num_ctx": 8192},
+		Parameters:     map[string]any{"max_tokens": 5, "reasoning_effort": "low", "model": "other"},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -110,7 +110,7 @@ func TestEncodeRequest(t *testing.T) {
 		`{"role":"user","content":[{"type":"text","text":"look"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AQI="}}]},` +
 		`{"role":"assistant","content":"","tool_calls":[{"index":0,"id":"c1","type":"function","function":{"name":"math_add","arguments":"{\"a\":1}"}}]},` +
 		`{"role":"tool","content":"{\"sum\":1}","tool_call_id":"c1"}],` +
-		`"model":"glm",` +
+		`"model":"glm","reasoning_effort":"low",` +
 		`"response_format":{"json_schema":{"name":"output","schema":{"type":"object"}},"type":"json_schema"},` +
 		`"thinking":{"type":"disabled"},"tool_choice":"auto",` +
 		`"tools":[{"function":{"description":"sum","name":"math_add","parameters":{"type":"object"}},"type":"function"}]}`

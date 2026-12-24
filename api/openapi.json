@@ -111,7 +111,7 @@
       "get": {
         "operationId": "listAgents",
         "summary": "List the agents the caller's runs may use",
-        "description": "The config file's agents (`source: config`) and the tenant's (`source: api`, with `version`), by name. Only admins and operators see `instructions`, and the config file's only when the server runs with -debug.",
+        "description": "The config file's agents (`source: config`) and the tenant's (`source: api`, with `version`), by name. Only admins and operators see `instructions`, `provider` and `parameters`, and the config file's only when the server runs with -debug.",
         "x-stability": "stable",
         "responses": {
           "200": {"description": "The agents.", "content": {"application/json": {"schema": {
@@ -961,6 +961,8 @@
           "role": {"type": "string"},
           "instructions": {"type": "string"},
           "model": {"type": "string"},
+          "provider": {"type": "string"},
+          "parameters": {"type": "object"},
           "tools": {"type": "array", "items": {"type": "string"}},
           "children": {"type": "array", "items": {"type": "string"}},
           "background": {"type": "boolean"},
@@ -977,6 +979,8 @@
           "role": {"type": "string"},
           "instructions": {"type": "string"},
           "model": {"type": "string"},
+          "provider": {"type": "string"},
+          "parameters": {"type": "object"},
           "tools": {"type": "array", "items": {"type": "string"}},
           "children": {"type": "array", "items": {"type": "string"}},
           "background": {"type": "boolean"},

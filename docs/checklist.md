@@ -31,9 +31,6 @@ days, L a week or more.
 
 ### 1. Less to write and less to read
 
-- [ ] Model settings per agent (M, read). `ChatRequest.Parameters` exists but the runtime never sets it,
-  so no agent can choose a temperature or output cap, and all share one provider. Add `parameters` and
-  named `providers` to the config, so a strong lead can use cheap workers.
 - [ ] Make the design docs match the code (M, read). 15 of the 26 tables in `02-postgres-schema.sql` are
   in no migration, `01-domain-model.md` describes entities that do not exist, `03-go-interfaces.md`
   lists interfaces such as `Scheduler`, and the README and `04` still tell the project's history.

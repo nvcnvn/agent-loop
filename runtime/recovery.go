@@ -78,6 +78,9 @@ func (o *Orchestrator) begin(ctx context.Context, claim store.Claim, st *runStat
 		return nil, o.endUnexecuted(ctx, run, claim, prior, core.RunFailed, "the process re-executing the run stopped")
 	}
 	in, err := o.storedInput(ctx, run)
+	if errors.Is(err, errNotExecutable) {
+		return nil, o.endUnexecuted(ctx, run, claim, prior, core.RunFailed, err.Error())
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -92,15 +95,18 @@ func (o *Orchestrator) begin(ctx context.Context, claim store.Claim, st *runStat
 		map[string]any{"event": "run_resumed", "from_status": run.Status, "reused_stages": stages, "reused_tasks": tasks}))
 }
 
+// errNotExecutable is what storedInput returns for a run that this process, as it is configured, cannot execute.
+var errNotExecutable = errors.New("this server cannot go on with the run")
+
 // storedInput rebuilds the start input of a stored run, with the agents it started with.
 func (o *Orchestrator) storedInput(ctx context.Context, run store.Run) (StartRunInput, error) {
 	in := StartRunInput{TenantID: run.TenantID, SessionID: run.SessionID, PrincipalID: run.StartedBy, Limits: run.Limits}
 	if err := json.Unmarshal(run.Workflow, &in.Workflow); err != nil {
-		return in, fmt.Errorf("stored workflow: %w", err)
+		return in, fmt.Errorf("%w: stored workflow: %w", errNotExecutable, err)
 	}
 	if len(run.Input) > 0 {
 		if err := json.Unmarshal(run.Input, &in.Input); err != nil {
-			return in, fmt.Errorf("stored input: %w", err)
+			return in, fmt.Errorf("%w: stored input: %w", errNotExecutable, err)
 		}
 	}
 	var err error
@@ -108,7 +114,10 @@ func (o *Orchestrator) storedInput(ctx context.Context, run store.Run) (StartRun
 		return in, err
 	}
 	if in.plan, err = compileWorkflow(in.Workflow, in.agents); err != nil {
-		return in, fmt.Errorf("stored workflow: %w", err)
+		return in, fmt.Errorf("%w: stored workflow: %w", errNotExecutable, err)
+	}
+	if err := checkProviders(in); err != nil {
+		return in, fmt.Errorf("%w: %w", errNotExecutable, err)
 	}
 	artifacts, err := o.Store.ListRunArtifacts(ctx, run.TenantID, run.ID)
 	if err != nil {

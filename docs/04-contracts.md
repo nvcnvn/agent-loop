@@ -315,15 +315,16 @@ for output gates, `output`, where tool approvals have `tool`.
 Agents are `runtime.Agent` values registered in Go, or come from the JSON file passed to
 `cmd/agent-loop -config` (or named by `AGENT_LOOP_CONFIG`), which also holds the deployment's
 settings: the named workflow templates, history compaction, the tool policy (§8: allow, deny,
-approval, budgets and per-tool `timeouts`) and `tenant_tool_policies`, the loop response and cost approval threshold (§8), the
-artifact size cap (`max_artifact_bytes`, §10), the run `limits` (`default` fills what a run does
-not ask for, `max` caps what it may), the worker pool (`concurrency`: `max_active_runs` executing,
-`max_queued_runs` waiting beyond them (§1), and `per_tenant`, `per_workflow`, `per_agent` and
-`per_tool` bounds), `approval_timeout`, `idle_warn_after`,
-`max_history_messages`, `tool_retry`, the `retention` of idle sessions and of memories
-(`{"sessions", "memories"}`, durations; `cmd/agent-loop` applies it at startup and every hour), the
-MCP servers (`mcp_servers`, and `tenant_mcp_servers` per tenant), in `visibility` which event
-visibilities each role reads, and in `redact` more patterns that logs and traces hide (§9).
+approval, budgets and per-tool `timeouts`) and `tenant_tool_policies`, the loop response and cost
+approval threshold (§8), the artifact size cap (`max_artifact_bytes`, §10), the run `limits`
+(`default` fills what a run does not ask for, `max` caps what it may), the worker pool
+(`concurrency`: `max_active_runs` executing, `max_queued_runs` waiting beyond them (§1), and
+`per_tenant`, `per_workflow`, `per_agent` and `per_tool` bounds), `approval_timeout`,
+`idle_warn_after`, `max_history_messages`, `tool_retry`, the `retention` of idle sessions and of
+memories (`{"sessions", "memories"}`, durations; `cmd/agent-loop` applies it at startup and every
+hour), the more model `providers`, the MCP servers (`mcp_servers`, and `tenant_mcp_servers` per
+tenant), in `visibility` which event visibilities each role reads, and in `redact` more patterns
+that logs and traces hide (§9).
 
 `${NAME}` anywhere in the file, an MCP header included, is replaced by the environment variable
 `NAME` before parsing (an unset one stops startup), so values and secrets can come from the
@@ -341,10 +342,12 @@ but not lift them, and a `default` above `max` is capped to it.
 
 ```json
 {
+  "providers": {"cheap": {"kind": "openai", "base_url": "https://models.example.com/v1", "api_key": "${CHEAP_KEY}"}},
   "agents": [
     {"name": "lead", "role": "plans the research", "instructions": "Split the question, then delegate.",
      "children": ["researcher"], "max_tool_loops": 6, "timeout": "2m"},
-    {"name": "researcher", "role": "finds facts", "tools": ["echo"]}
+    {"name": "researcher", "role": "finds facts", "tools": ["echo"],
+     "provider": "cheap", "model": "small-model", "parameters": {"temperature": 0.2}}
   ],
   "workflows": [
     {"name": "research", "stages": [{"name": "answer", "agents": [{"name": "lead", "prompt": "{{input.question}}"}]}]}
@@ -360,7 +363,17 @@ but not lift them, and a `default` above `max` is capped to it.
 }
 ```
 
-- `model` defaults to the server's model, and every agent uses the server's provider.
+- `model` defaults to the server's model on the server's provider, which the environment names.
+  `providers` adds endpoints by name, each `{"kind": "openai" | "ollama", "base_url", "api_key",
+  "timeout", "price", "extra"}`: `timeout` bounds one call (default 2 minutes); `price` (cost units
+  per million `input`, `cached_input` and `output` tokens), `api_key` and `extra` (fields added to
+  every request, whatever the agent's parameters say) are for `openai`, the kind of any
+  OpenAI-compatible endpoint. An agent picks one with `"provider": "<name>"` and must then name its
+  `model`. Processes that share a database need the same providers: a run whose agent names one that
+  is gone is refused, or fails when it was already going, and can be resumed once the provider is back.
+- `parameters` go with each of the agent's model calls: `temperature`, `top_p`, `max_tokens`, `seed`
+  and `stop` on every provider, and any other field of the request that an OpenAI-compatible
+  endpoint takes, or any other of Ollama's `options`.
 - `tools` lists registry tools the agent may call; `max_tool_loops` (default 4) caps its model calls
   per task; `timeout` bounds each task attempt. An agent still calling tools at the cap gets one more
   call, without tools, to answer with what it has; that answer's `agent_message_created` has
@@ -394,20 +407,20 @@ but not lift them, and a `default` above `max` is capped to it.
 Tenants define more agents over the API, in the same JSON without `name` (taken from the path):
 - `GET /v1/agents` lists the agents the caller's runs may use, the file's (`"source": "config"`)
   and the tenant's (`"source": "api"`, with `version`), by name. Admins and operators see the
-  tenant's agents' `instructions`, and the file's only when the server runs with `-debug`.
+  tenant's agents' `instructions`, `provider` and `parameters`, and the file's only when the server runs with `-debug`.
 - `PUT /v1/agents/{name}` (admins) creates or replaces one of the tenant's agents and answers
   `{"name", "version"}`, the version counting from 1. A name is 1 to 64 letters, digits, `_`, `.`
-  or `-`, and every tool and child must exist (400 otherwise); a name the file uses answers 409.
+  or `-`, every tool, child and provider must exist, and `parameters` may only be the five every
+  provider has (400 otherwise); a name the file uses answers 409.
 - `DELETE /v1/agents/{name}` (admins) removes one (204); the file's answer 409.
 
-A tenant's agents run on the server's provider and, unless they name one, its model; a server
-without a provider (`Orchestrator.Provider`) refuses them (400). A stored definition that no longer
-decodes is skipped with a warning. Each tenant agent has its own `per_agent` concurrency bound, and
-an agent is offered `delegate` only for the children that exist. A run resolves
-its agents when it starts and keeps those definitions when it resumes; re-execution uses the
-current ones. The file's `tool_policy` (§8) applies to every agent. There are no model
-profiles, per-agent tool or memory policies, per-agent default limits, or per-agent visibility
-rules.
+A tenant's agents run on the server's provider and model unless they name others of the file's; a
+server without a provider (`Orchestrator.Provider`) refuses them (400). A stored definition that no
+longer decodes is skipped with a warning. Each tenant agent has its own `per_agent` concurrency
+bound, and an agent is offered `delegate` only for the children that exist. A run resolves its
+agents when it starts and keeps those definitions when it resumes; re-execution uses the current
+ones. The file's `tool_policy` (§8) applies to every agent. There are no model profiles, per-agent
+tool or memory policies, per-agent default limits, or per-agent visibility rules.
 
 ## 5. Tool Registration Contract
 

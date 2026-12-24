@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"slices"
 	"strings"
@@ -373,19 +374,10 @@ type toolCall struct {
 	} `json:"function"`
 }
 
-// paramNames maps canonical ChatRequest.Parameters keys to this protocol's.
-var paramNames = map[string]string{"temperature": "temperature", "top_p": "top_p", "max_tokens": "max_tokens", "seed": "seed", "stop": "stop"}
-
 func (p *Provider) encodeRequest(req model.ChatRequest) ([]byte, error) {
 	body := map[string]any{}
-	for k, v := range p.Extra {
-		body[k] = v
-	}
-	for k, v := range req.Parameters {
-		if name, ok := paramNames[k]; ok {
-			body[name] = v
-		}
-	}
+	maps.Copy(body, req.Parameters)
+	maps.Copy(body, p.Extra)
 	msgs := make([]message, 0, len(req.Messages))
 	for _, m := range req.Messages {
 		om := message{Role: m.Role, Content: m.Content, ToolCallID: m.ToolCallID}

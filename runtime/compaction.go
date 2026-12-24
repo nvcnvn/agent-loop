@@ -170,12 +170,26 @@ func (c Compaction) exceeded(msgs []store.MessageProjection) bool {
 	return c.MaxTokens > 0 && chars/4 > c.MaxTokens
 }
 
+func (o *Orchestrator) compactionAgent() (Agent, error) {
+	a, ok := o.Agents[o.Compaction.Agent]
+	if !ok {
+		return a, fmt.Errorf("compaction agent %q: %w", o.Compaction.Agent, core.ErrNotFound)
+	}
+	if a.Provider == nil {
+		a.Provider = o.providerOf(a)
+	}
+	if a.Provider == nil {
+		return a, fmt.Errorf("compaction agent %q: no provider %q", a.Name, a.ProviderName)
+	}
+	return a, nil
+}
+
 // compact asks the Compaction agent to fold older into prev, stores the new
 // summary as a snapshot message and records a snapshot_created event.
 func (o *Orchestrator) compact(ctx context.Context, in StartRunInput, runID core.RunID, prev snapshot, older []store.MessageProjection) (snapshot, error) {
-	agent, ok := o.Agents[o.Compaction.Agent]
-	if !ok {
-		return prev, fmt.Errorf("compaction agent %q: %w", o.Compaction.Agent, core.ErrNotFound)
+	agent, err := o.compactionAgent()
+	if err != nil {
+		return prev, err
 	}
 	var b strings.Builder
 	if prev.Summary != "" {
@@ -241,9 +255,9 @@ func (o *Orchestrator) compactTask(ctx context.Context, in StartRunInput, runID 
 	if !slices.ContainsFunc(messages[base:cut], func(m model.Message) bool { return m.Role == model.RoleAssistant }) {
 		return messages, nil
 	}
-	agent, ok := o.Agents[c.Agent]
-	if !ok {
-		return nil, fmt.Errorf("compaction agent %q: %w", c.Agent, core.ErrNotFound)
+	agent, err := o.compactionAgent()
+	if err != nil {
+		return nil, err
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "Task:\n%s\n\nWork so far:\n", prompt)
