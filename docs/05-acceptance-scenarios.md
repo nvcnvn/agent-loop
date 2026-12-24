@@ -32,6 +32,8 @@
    `TestMessageToAQueuedRunIsHeardOnceAndByLaterRunsAsHistory`).
 10. A run started while another of its session is going runs beside it, waits, is refused or takes its
     place, as asked (`TestStartInABusySession`, `storetest.Queue`).
+11. A Go program runs one agent on one prompt and gets each of the run's events once, in order
+    (`TestRunYieldsEveryEventOnce`).
 
 ## Sequential Multi-Agent Workflow
 

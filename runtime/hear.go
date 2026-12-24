@@ -2,7 +2,6 @@ package runtime
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 
 	"github.com/nvcnvn/agent-loop/core"
@@ -37,7 +36,5 @@ func (o *Orchestrator) hear(ctx context.Context, at scope, step core.StepID, mes
 }
 
 func (h *heard) add(ev core.Event) {
-	var said struct{ Content string }
-	_ = json.Unmarshal(ev.Payload, &said)
-	h.turns, h.through = append(h.turns, model.Message{Role: model.RoleUser, Content: said.Content}), ev.Sequence
+	h.turns, h.through = append(h.turns, model.Message{Role: model.RoleUser, Content: ev.Text()}), ev.Sequence
 }

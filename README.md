@@ -5,6 +5,36 @@ This repo contains both the design (under [docs/](docs/)) and a working
 first-slice implementation that runs on `go test ./...` with no external
 services.
 
+## Hello, agent
+
+An agent with one tool, from [cmd/hello/main.go](cmd/hello/main.go):
+
+```go
+type city struct{ Name string }
+
+func main() {
+	tools := tool.NewRegistry()
+	weather := core.ToolDefinition{Name: "weather", Description: "The weather in a city.", SideEffect: core.SideReadExternal}
+	if err := tool.Add(tools, weather, func(_ context.Context, _ tool.Call, in city) (string, error) {
+		return "light rain in " + in.Name, nil
+	}); err != nil {
+		log.Fatal(err)
+	}
+	agent := runtime.Agent{Name: "assistant", Model: "qwen3-vl:2b", Provider: ollama.New("", nil), Tools: []string{"weather"}}
+	o := runtime.NewOrchestrator(store.NewMemStore(), tools, []runtime.Agent{agent})
+	for ev, err := range o.Run(context.Background(), runtime.Ask("assistant", "Do I need an umbrella in Hanoi?")) {
+		if err != nil {
+			log.Fatal(err)
+		}
+		fmt.Println(ev.Type, ev.Text())
+	}
+}
+```
+
+`Run` yields everything that happens as events, which are also stored: here in memory, and in
+PostgreSQL with `pg.New` and `Migrate`. The run goes on when its reader leaves, and a workflow of several agents
+is started the same way.
+
 ## Design docs
 
 - [Requirements](requirement.md)

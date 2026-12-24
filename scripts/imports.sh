@@ -23,6 +23,7 @@ api: core model observe policy runtime store tool tool/memory
 scenario:
 cmd/agent-loop: *
 cmd/example-workflow: *
+cmd/hello: *
 '
 module=$(go list -m)
 go list -f '{{.ImportPath}} {{join .Imports " "}}' ./... | MAP=$map awk -v m="$module/" '

@@ -139,6 +139,15 @@ type Event struct {
 	RecordedAt      time.Time       `json:"recorded_at"`
 }
 
+// Text returns the content of a message event, and "" for any other.
+func (e Event) Text() string {
+	var p struct{ Content string }
+	if e.Type == EvHumanMessage || e.Type == EvAgentMessage || e.Type == EvTaskMessage {
+		_ = json.Unmarshal(e.Payload, &p)
+	}
+	return p.Content
+}
+
 // Limits mirrors §9.2 budget enforcement requirements.
 type Limits struct {
 	MaxDepth            int           `json:"max_depth,omitempty"`

@@ -33,3 +33,11 @@ func TestLimitsFillAndNegative(t *testing.T) {
 		t.Fatal("Negative")
 	}
 }
+
+func TestEventTextIsThatOfMessages(t *testing.T) {
+	for typ, want := range map[string]string{EvAgentMessage: "hi", EvHumanMessage: "hi", EvTaskMessage: "hi", EvToolCompleted: ""} {
+		if got := (Event{Type: typ, Payload: []byte(`{"content":"hi"}`)}).Text(); got != want {
+			t.Errorf("%s: %q", typ, got)
+		}
+	}
+}

@@ -31,8 +31,6 @@ days, L a week or more.
 
 ### 1. Less to write and less to read
 
-- [ ] Hello world in 30 lines (S, read). The example needs a store, registry, orchestrator, session and
-  workflow. Add one call that runs one agent on a prompt and yields its events as an `iter.Seq2`.
 - [ ] Durations as `"30s"` (S, read). Config, workflows and limits take nanoseconds
   (`"max_runtime": 1800000000000`). Accept strings everywhere, and keep reading stored numbers.
 - [ ] Model settings per agent (M, read). `ChatRequest.Parameters` exists but the runtime never sets it,
