@@ -10,7 +10,7 @@ import (
 
 // Replay rebuilds the terminal state of a run by re-reading its events.
 //
-// This is the "strict replay" mode described in docs/04-contracts-and-tests.md:
+// This is the "strict replay" mode described in docs/04-contracts.md:
 // we do not re-call the model or tools; we recompute projections from the
 // stored event stream and verify the run reaches its persisted terminal state.
 func Replay(ctx context.Context, s store.Store, tenant core.TenantID, runID core.RunID) (Result, error) {

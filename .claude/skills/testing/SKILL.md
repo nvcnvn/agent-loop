@@ -75,7 +75,7 @@ Rules:
   Use the scripted `model.MockProvider` and `store.MemStore`, never ad-hoc mocks.
 - A bug gets a failing test before the fix. For decoders, add the crashing
   input as an `f.Add` seed so it runs on every `go test`.
-- Each acceptance scenario in `docs/04-contracts-and-tests.md` that a change
+- Each acceptance scenario in `docs/05-acceptance-scenarios.md` that a change
   implements gets a test in the same change.
 - Only `cmd/` and `scenario/` may import `model/ollama` and `model/openai`.
   Everything else uses `model.Provider`.

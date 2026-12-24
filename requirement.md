@@ -285,7 +285,7 @@ SSE requirements:
 - [x] Provide a clean REST API first.
 - Keep room for future ADK-compatible inbound or outbound integration.
 - [x] Document which parts are stable public API versus internal runtime contracts (OpenAPI:
-  `api/openapi.json`, described in `docs/04-contracts-and-tests.md` §1).
+  `api/openapi.json`, described in `docs/04-contracts.md` §1).
 
 ## 9. Safety and Control
 

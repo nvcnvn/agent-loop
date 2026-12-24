@@ -11,13 +11,11 @@ services.
 - [Domain model and state machines](docs/01-domain-model.md)
 - [PostgreSQL schema sketch](docs/02-postgres-schema.sql)
 - [Go interface contracts](docs/03-go-interfaces.md)
-- [Development contracts and test scenarios](docs/04-contracts-and-tests.md)
+- [Contracts](docs/04-contracts.md)
+- [Acceptance scenarios](docs/05-acceptance-scenarios.md)
 - [Improvement checklist](docs/checklist.md)
 
 ## What is implemented
-
-The recommended first vertical slice from
-[docs/04-contracts-and-tests.md](docs/04-contracts-and-tests.md):
 
 | Capability | Where |
 | --- | --- |
@@ -109,7 +107,7 @@ curl -X POST http://localhost:8080/v1/runs \
 ```
 
 The workflow and config formats are in
-[docs/04-contracts-and-tests.md](docs/04-contracts-and-tests.md) §3 to §5. A failed or timed-out run
+[docs/04-contracts.md](docs/04-contracts.md) §3 to §5. A failed or timed-out run
 can be resumed with `POST /v1/runs/<run_id>/resume`.
 
 To export traces, point the server at an OTLP/HTTP collector, for example a local Jaeger:
@@ -139,7 +137,7 @@ sessions they participate in. Whoever creates a session owns it and adds others 
 `member` or `viewer` (`PUT /v1/sessions/{sid}/participants/{pid}`). Each role reads the event
 visibilities that `visibility` in the `-config` file gives it (members and viewers: `public` and
 `participant`; operators also `internal` and `audit`; admins also `hidden_reasoning` and hidden
-payloads). [docs/04-contracts-and-tests.md](docs/04-contracts-and-tests.md) §1 has the full rules.
+payloads). [docs/04-contracts.md](docs/04-contracts.md) §1 has the full rules.
 
 The debug console is served by the same Go binary and has no separate
 frontend build step. It can create or resume sessions, send human
@@ -263,7 +261,7 @@ While implementing, the following gaps in `requirement.md` and `docs/`
 were resolved in code:
 
 1. **Concrete REST contract** — [api/openapi.json](api/openapi.json) is the REST contract
-   ([docs/04](docs/04-contracts-and-tests.md) §1).
+   ([docs/04](docs/04-contracts.md) §1).
 2. **CI-friendly persistence** — an in-memory `EventStore` /
    `RunStore` / `TaskStore` / `ApprovalStore` / `ArtifactStore` that
    satisfies the same interfaces a Postgres driver would. Tests run

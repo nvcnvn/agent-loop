@@ -143,7 +143,7 @@ type ToolDefinition struct {
 ## Runtime Orchestration
 
 Workflows and agents are the JSON-tagged structs `runtime.Workflow`, `runtime.Stage` and
-`runtime.Agent`, whose fields are the contract in `docs/04-contracts-and-tests.md` §3 and §4.
+`runtime.Agent`, whose fields are the contract in `docs/04-contracts.md` §3 and §4.
 `StartRunInput.Template` names one of `Orchestrator.Workflows` instead of passing a `Workflow`;
 `runtime.ExpandEnv` fills a config file's `${VAR}` from the environment, `runtime.ParseConfig(data
 []byte) (runtime.Config, error)` decodes and checks it, and `Config.Apply(o *Orchestrator)` sets its

@@ -1,10 +1,9 @@
-# Contracts and Test Scenarios
+# Contracts
 
-The requirements need more than entities, SQL, and interfaces before development starts. The following contracts should be treated as first-class inputs to implementation.
+What callers, tools, providers and operators can rely on. [05-acceptance-scenarios.md](05-acceptance-scenarios.md)
+names the tests that hold the runtime to it.
 
-## Contracts to Define Before Development
-
-### 1. Public REST API Contract
+## 1. Public REST API Contract
 
 [api/openapi.json](../api/openapi.json), an OpenAPI 3.1 document served without identity at
 `GET /v1/openapi.json`, describes every route the server registers: parameters, request and
@@ -158,7 +157,7 @@ times out, or the run ends, what it still waited for becomes `canceled`, which i
 A run that did nothing but wait for `Orchestrator.ParkAfter` (1s) is parked: it takes no process,
 lease or slot until an answer, an expiry or a cancel puts it back in the queue, at the place it had.
 
-### 2. SSE Event Contract
+## 2. SSE Event Contract
 
 Define a versioned event envelope:
 
@@ -229,7 +228,7 @@ Required behavior:
   (a model call failed), and `failed` for the rest.
 - Event names are backward-compatible or versioned.
 
-### 3. Workflow Definition Contract
+## 3. Workflow Definition Contract
 
 A workflow is JSON (`runtime.Workflow`). A client sends it as `workflow` in `POST /v1/runs`, or
 starts a named template from the server's config file (§4) with `"template": "<name>"`. The run
@@ -293,7 +292,7 @@ The run records its workflow decisions as `system_event_recorded` events whose `
 use `approval_requested` and `approval_resolved` with `stage`, `gate` (`start` or `output`) and,
 for output gates, `output`, where tool approvals have `tool`.
 
-### 4. Agent Definition Contract
+## 4. Agent Definition Contract
 
 Agents are `runtime.Agent` values registered in Go, or come from the JSON file passed to
 `cmd/agent-loop -config` (or named by `AGENT_LOOP_CONFIG`), which also holds the deployment's
@@ -376,7 +375,7 @@ current ones. The file's `tool_policy` (§8) applies to every agent. There are n
 profiles, per-agent tool or memory policies, per-agent default limits, or per-agent visibility
 rules.
 
-### 5. Tool Registration Contract
+## 5. Tool Registration Contract
 
 A tool is a `core.ToolDefinition` and a `tool.Executor`, registered by name in a `tool.Registry`.
 The definition holds the name, version, description, input and output JSON Schema, idempotency
@@ -444,7 +443,7 @@ MCP servers are listed under `mcp_servers` in the `-config` file (§4):
   fail at once with "circuit open" for `break_for` (default 30s), and every further failure reopens
   the circuit until a call succeeds.
 
-### 6. Model Provider Contract
+## 6. Model Provider Contract
 
 Two adapters implement `model.Provider`:
 - `model/ollama` calls `/api/chat` and reads what each model supports from `/api/show` once per
@@ -473,7 +472,7 @@ Usage reports prompt, completion and cached tokens. The OpenAI adapter prices th
 `Provider.Price` (cost units per million input, cached input and output tokens), which fills
 `Usage.CostUnits` for the cost budget.
 
-### 7. Replay Contract
+## 7. Replay Contract
 
 A run stores what replaying it needs: its workflow, input, limits and input images; each model
 call's full request (messages, tools, schema, parameters) in `model_call_started.hidden_payload.request`
@@ -497,7 +496,7 @@ Two kinds of replay use them:
 
 Not yet stored: agent definition versions, budget reservations, and random seeds.
 
-### 8. Policy and Budget Contract
+## 8. Policy and Budget Contract
 
 The tool policy (`policy.ToolPolicy`: `Orchestrator.Policy` in Go, `tool_policy` in the `-config`
 file) decides for each tool whether agents may call it and whether each call waits for approval:
@@ -569,7 +568,7 @@ before its next model call for an approval whose `request` holds `"gate": "cost"
 threshold; concurrent tasks wait for the same answer. Without approval the model calls fail with
 `policy_denied`, and resuming the failed run asks again; re-execution never asks.
 
-### 9. Security and Tenancy Contract
+## 9. Security and Tenancy Contract
 
 Decide v1 deployment mode explicitly:
 - data model: multi-tenant capable
@@ -609,7 +608,7 @@ Decide v1 deployment mode explicitly:
   without the key fails to read a sealed value (`pg.ErrSealed`), and gives such a run back to the
   queue for a lease period.
 
-### 10. Storage and Artifact Contract
+## 10. Storage and Artifact Contract
 
 - A tool returns artifacts in `tool.Result.Artifacts` (name, kind, MIME type, content, metadata).
   After a successful call the runtime stores each with the call's tenant, session, run, task and
@@ -637,7 +636,7 @@ Decide v1 deployment mode explicitly:
   image does not start. Not yet: object storage for large files, and checksums.
 - Re-execution answers tool calls from their recorded output, so its copy produces no artifacts.
 
-### 11. Migration Contract
+## 11. Migration Contract
 
 - Migrations are numbered files in `store/pg/migrations/` (`0001_<name>.sql`, no gaps).
   `pg.Store.Migrate`, run at startup, applies those newer than the latest version in
@@ -648,7 +647,7 @@ Decide v1 deployment mode explicitly:
   working with the previous binary: destructive changes need a compatibility migration first, and
   enum changes are append-only.
 
-### 12. Error Taxonomy
+## 12. Error Taxonomy
 
 REST errors are `{"code", "message", "retryable"}`. `retryable` is true on 503, which also sends
 `Retry-After`. The codes:
@@ -664,216 +663,3 @@ A run's or task's failure is recorded in an `error_recorded` event whose `code` 
 `budget_exceeded`, `policy_denied`, `provider_unavailable`, `unsupported_capability`,
 `loop_detected`, `paused`, `canceled`, `timed_out` or `failed`; a tool call's failure that fails its
 task carries the same code as `fatal` on `tool_call_completed`.
-
-## Acceptance Test Scenarios
-
-### Agent Definition
-
-1. Define agents over the API, use them in a tenant's runs only, and remove them
-   (`TestTenantDefinedAgents`, `TestAgentsOverREST`, `storetest.Agents`).
-
-### Session and Run Lifecycle
-
-1. Create a session, post a human message, start a run, receive ordered SSE events, and finish successfully.
-2. Start a run with an idempotency key twice and verify only one run is created.
-3. Cancel a running run and verify in-flight model/tool calls receive cancellation.
-4. Stop a process after any of a run's writes, or lose any one write: the next process finishes the run
-   with every stage, task, model reply and tool call done once (`TestRunSurvivesDeathAtEveryStep`,
-   `TestPg_ResumeAndReExecuteKeepToolOutput`), a call of unknown outcome is not repeated
-   (`TestCutOffCallWithUnknownOutcomeIsNotRepeated`), the agents are the ones the run started with
-   (`TestResumedRunKeepsTheAgentsItStartedWith`), a stage that ended with failed agents stays ended
-   (`TestResumeDoesNotRepeatAPartlyFailedStage`), and a run that keeps stopping its processes fails
-   (`TestRunThatKeepsKillingItsProcessFails`), but not the runs queued behind it
-   (`TestRunsBehindOneThatKillsItsProcessesAreNotBlamed`).
-5. Resume a failed or timed-out run: it goes back to `queued`, completed tasks are reused and the
-   failed task goes on. Succeeded and canceled runs cannot be resumed.
-6. Agents see the session's earlier human messages (always as user turns) and earlier runs' answers
-   (as assistant turns) between their instructions and the stage prompt.
-7. Post a message that starts a run with it as input (`TestPostMessageStartsARun`).
-8. An agent asks a question and the next human message continues its run; an unanswered question
-   expires back to the agent (`TestAskHumanContinuesWithTheNextMessage`,
-   `TestUnansweredQuestionGoesBackToTheAgent`).
-
-### Sequential Multi-Agent Workflow
-
-1. Execute `requirements -> code -> review -> test` as sequential tasks.
-2. Force review failure and verify the workflow hands back to the code task.
-3. Enforce max retry count and fail with a diagnostic reason.
-
-### Concurrent Sub-Agent Workflow
-
-1. Execute `planner -> research agents in parallel -> synthesizer`.
-2. Verify child tasks run concurrently but persisted events have deterministic sequence.
-3. Test `fail_fast`, `wait_all`, `quorum` (`TestParallelStageQuorum`), and `best_effort` fan-in
-   policies.
-4. Exhaust per-workflow concurrency and verify excess tasks wait rather than start.
-
-### Tool Calling
-
-1. Register a native Go tool and validate input schema before execution
-   (`TestToolInputValidatedBeforeExecution`).
-2. Reject a tool call denied by policy.
-3. Require approval for an external side-effecting tool (`TestSideEffectPolicyRequiresApproval`).
-4. Run parallel read-only tool calls and fan in results.
-5. Serialize exclusive tools even when scheduled concurrently.
-6. Cancel a parallel tool group and verify all in-flight calls observe context cancellation.
-
-### MCP Integration
-
-1. Discover tools from a mock MCP server.
-2. Translate MCP schemas into internal tool definitions.
-3. Invoke an MCP tool with timeout and retry policy.
-4. Trip a circuit breaker after repeated MCP failures.
-5. Pick up tools a server adds, changes or removes after startup, leaving other tools alone
-   (`TestRegistryFollowsServerToolChanges`, `TestReconnectRefreshesTools`,
-   `TestToolNamesOfOthersAreLeftAlone`).
-
-### Model Abstraction
-
-1. Run a workflow through a mock provider with deterministic responses.
-2. Verify unsupported capabilities fail before model invocation.
-3. Verify token accounting updates the budget ledger.
-4. Stream model tokens into `agent_message_delta` SSE events (`TestSSEStreamDeltas`), and never
-   retry a stream after its first delta (`TestRetryStreamOnlyBeforeFirstDelta`).
-
-### Persistence and Replay
-
-1. Store every model input/output, tool input/output, and policy decision for a run.
-2. Replay from raw events and verify the same terminal state.
-2a. Re-execute a run from its recorded model and tool outputs and reach the same result
-    (`TestReExecuteReproducesRun`, and every scenario re-executes its runs); a changed prompt
-    fails the copy (`TestReExecuteDetectsDivergence`).
-2b. Re-execute runs stored by earlier versions to the same result: real runs of the scenarios,
-    including image input, saved with their agents, tools, history, input images and events in
-    `scenario/testdata/runs` (`TestRecordedRunsReExecute`).
-3. Replay from snapshot plus tail events and verify the same terminal state.
-4. Detect replay mismatch when a stored tool result differs from a recomputed result.
-5. Retry a failed tool call only when the tool is idempotent (`TestTransientToolFailuresAreRetriedWhenSafe`,
-   `TestTimedOutCallOfAnIdempotentToolIsRetried`), and re-execute a run that a tool's cost ended
-   (`TestReExecuteToolCostOverrun`).
-
-### Snapshot and Compaction
-
-1. Trigger snapshot by message count (`TestCompactionSummarizesOlderHistory`).
-2. Trigger snapshot by token count (`TestCompactionByTokens`).
-3. Verify raw history remains available after snapshot.
-4. Verify snapshot generation creates auditable events and model call records.
-5. Fold the previous summary into the next (`TestCompactionFoldsTheLastSummaryIntoTheNext`).
-6. Keep facts from early turns through two summaries on a hosted model
-   (`TestLiveLongSessionCompaction`, paid: `make test-paid`).
-7. Summarize a task's older tool-loop rounds once they pass `task_max_tokens`, keeping the latest,
-   and re-execute the run alike (`TestCompactionWithinATask`); fold one task summary into the next
-   without summarizing a summary alone (`TestTaskCompactionDoesNotResummarizeItsSummary`).
-
-### Budget and Safety
-
-1. Stop a run when token budget is exhausted.
-2. Stop a run when sub-agent budget is exhausted.
-3. Pause or fail a run after repeated identical tool calls (`TestLoopDetectorTripsOnRepeats`,
-   `TestLoopPausesRun`), or ask whether it may carry on (`TestLoopAsksForApproval`).
-4. Pause or fail a run after repeated near-identical messages (`TestNearIdenticalRepliesFailTheRun`),
-   hand-back drafts (`TestNearIdenticalHandBackDraftsFailTheRun`) or delegations
-   (`TestRepeatedDelegationFailsTheRun`), and after a retry storm (`TestRetryStormFailsTheRun`).
-5. Detect long idle wait and emit diagnostic event.
-6. Limit a tool's calls, time and cost per run (`TestToolBudgets`, `TestEveryToolBudgetApplies`,
-   `TestRejectedCallLeavesTheToolBudget`).
-
-### Human Approval
-
-1. Block a dangerous tool call until approval.
-2. Approve asynchronously and resume the run.
-3. Reject approval; the agent receives the rejection as the tool result and the run continues.
-4. Expire approval and verify timeout handling, also while other calls work
-   (`TestApprovalExpiresWhileAnEarlierCallWorks`).
-5. Ask once before a run goes past its cost threshold (`TestCostThresholdAsksOnce`).
-6. Stop a process while its run waits, whatever it asked for: the question stays open, is answered
-   while no process runs or after, and is asked once (`TestQuestionsOutliveTheirProcess`,
-   `TestAnswersSurviveDeathAtEveryStep`); a gate of a stage that runs again is asked again
-   (`TestGateOfAStageThatRunsAgainIsAskedAgain`), and so is one whose output changed
-   (`TestOutputApprovalCountsForThatOutputOnly`).
-7. Waiting takes no running time (`TestClockStopsWhileARunWaitsForAPerson`), unless something else of
-   the run works (`TestClockRunsWhileAnythingWorks`).
-8. One reply's approvals are asked for together, and hold up only what comes after them
-   (`TestApprovalsOfOneReplyAreAskedTogether`).
-9. A run that only waits takes no slot, and goes on after an answer, an expiry or a cancel
-   (`TestParkedRunLeavesItsPlaceToOthers`, `TestAnswerWhileParkingIsNotMissed`,
-   `TestRunIsParkedAsOftenAsItAsks`); parking gives it no more running time
-   (`TestParkingDoesNotGiveARunMoreTime`).
-10. Withdraw what the rest of a failed run still asks, and nothing on a shutdown
-   (`TestFailedCallWithdrawsTheQuestionsOfTheOthers`, `TestShutdownLeavesEveryQuestionOpen`).
-
-### Memory and Retrieval
-
-1. Write memory only through `memory.save`, at the configured scope
-   (`TestWriteScopeLimitsWhoFindsAMemory`).
-2. Retrieve memories scoped by tenant, project, session, and workflow, nearest first, on every store
-   (`storetest.Memories`, run by `TestMemStoreMemories` and `TestPg_Memories`).
-3. Return memory provenance with each hit (`TestSaveThenSearchAcrossSessions`).
-4. Verify a rejected memory write creates no memory (`TestSaveRejectsEmptyAndOversizedMemories`).
-5. A hosted model saves facts in one session and recalls them in another
-   (`TestLiveMemoryAcrossSessions`, paid).
-6. Share project memory between the sessions of a project only (`TestProjectScope`).
-7. Ingest documents and text artifacts in parts with their provenance (`TestIngestDocument`,
-   `TestIngestIntoMemory`).
-
-### Observability and Operations
-
-1. Emit traces across model calls, tool calls, and sub-agent boundaries.
-2. Emit metrics for latency, token use, cost, queue depth, failures, retries, and tool usage.
-3. Shut down between the steps of each run, without paying for a call twice, and go on after a restart
-   (`TestShutdownHandsOverBetweenSteps`, `TestShutdownDuringAToolCallMakesNoFurtherModelCall`,
-   `TestShutdownDoesNotWaitForPeople`).
-4. Apply backpressure when queue depth exceeds configured limits.
-5. Take limits, the worker pool and tool settings from the config file and environment
-   (`TestConfigSetsLimitsPoolAndTools`).
-6. Share the queue among processes (`TestProcessesShareTheQueue`, `storetest.Queue`).
-7. Lease runs across processes sharing a store: one executes each, a cancel reaches it, a shutdown
-   hands its runs over, a process that cannot renew stops, a finished run's lease is free when
-   `Wait` returns, and a run canceled while unheld ends with its tasks and approvals closed
-   (`TestRunsLeasedAcrossProcesses`, `TestLeaseReleasedBeforeWaitReturns`,
-   `TestLocalCancelIsRecorded`, `TestRecoverCancelsRequestedRunCleanly`, `storetest.Leases`,
-   `storetest.Commits`).
-8. Survive injected failures: a model connection dropped before replying, or a reply cut off
-   before its first delta over HTTP/1.1 or HTTP/2, is retried (`TestModelNetworkLossIsRetried`,
-   `TestHTTP2StreamResetMidwayIsUnexpectedEOF`); a reply cut off later fails the call, since its
-   start already reached the client. An MCP server's lost connection is reopened and its
-   idempotent calls retried (`TestReconnectsAndRetriesIdempotentCalls`), a tool that times out
-   returns the error to the model or is retried when idempotent
-   (`TestToolTimeoutReturnsErrorToModel`, `TestTimedOutCallOfAnIdempotentToolIsRetried`), and a
-   process that stops mid-run has the run finished by the next one (`TestRecoverResumesInterruptedRun`,
-   `TestShutdownCheckpointsRunsForRecovery`, `TestRunsLeasedAcrossProcesses`).
-
-### Security
-
-1. Prevent cross-tenant reads for sessions, runs, events, tools, artifacts, and memory, and
-   cross-tenant run cancellation; keep a tenant's own tools and tool policy to its runs
-   (`TestTenantScopedTools`).
-2. Redact secrets from logs, traces and stored errors (`TestToolSecretsAreRedacted`,
-   `TestToolSecretsStayOutOfStoredEvents`, `TestRedactor`), and read tools' credentials per tenant
-   (`TestSecrets`).
-3. Verify audit records for user actions and approval decisions (`TestCancelRunIsAudited`,
-   `TestResolveApprovalEndpoint`, `storetest.Approvals`).
-4. Enforce the retention policy: idle sessions go with everything in them, sessions with recent
-   activity or an unfinished run stay, and old memories go (`TestRetentionPurgesIdleSessions`,
-   `storetest.Retention`); nothing is written into a purged session (`TestPg_NoWritesIntoAPurgedSession`).
-5. Reject a request without a valid API key with 401; a valid key fixes the tenant and principal,
-   whatever identity headers say.
-6. Keep members and viewers to the sessions they participate in, and to what their session role
-   allows; serve each role only the visibilities it may read (`TestRolesAndSessionMembership`,
-   `TestListRunEventsFiltersInternalVisibility`, `storetest.Participants`).
-7. Encrypt sensitive columns at rest, read them back, rotate keys and refuse to read without the key
-   (`TestPg_SealedColumns`, `TestSealer`).
-
-## Recommended First Development Slice
-
-Build the smallest useful vertical slice:
-
-1. PostgreSQL migrations for tenants, principals, sessions, runs, tasks, steps, events, messages, tools, and approvals.
-2. Mock model provider with deterministic scripted responses.
-3. Native Go tool registry with one read-only demo tool.
-4. REST endpoints for session, message, start run, list events, and SSE subscribe.
-5. Runtime that can execute one root agent, spawn sequential child tasks, and persist events.
-6. Budget enforcement for max steps, max tool calls, max runtime, and max depth.
-7. Acceptance tests for successful run, policy-denied tool, cancellation, and replay from events.
-
-Do concurrent sub-agents and MCP after the event store, scheduler, and policy decisions are stable. Those features depend heavily on deterministic event ordering and cancellation semantics.

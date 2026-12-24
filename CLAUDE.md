@@ -24,7 +24,7 @@
 - Tests drive the real code through its ports and assert on stored events and results. Use the
   scripted `model.MockProvider` and `store.MemStore` rather than ad-hoc mocks. Fuzz every decoder of
   external input (model output, tool arguments, REST bodies). Each acceptance scenario in
-  `docs/04-contracts-and-tests.md` that a change implements gets a test in the same change, and a
+  `docs/05-acceptance-scenarios.md` that a change implements gets a test in the same change, and a
   bug gets a failing regression test before the fix.
 
 ## Comments
@@ -40,8 +40,8 @@
 - `requirement.md` is what the framework must do. Under `docs/`: `01-domain-model.md` the
   entities and state machines, `02-postgres-schema.sql` the schema (kept in step with the
   migrations in `store/pg/migrations/`), `03-go-interfaces.md` the package contracts,
-  `04-contracts-and-tests.md` the external contracts and acceptance scenarios. `README.md` says
-  what is implemented and how to run it.
+  `04-contracts.md` the external contracts, `05-acceptance-scenarios.md` the scenarios the tests
+  cover. `README.md` says what is implemented and how to run it.
 - Docs say what the code can't: decisions and why, contracts in plain words, operating facts. They
   don't restate code steps. Evidence, timings and the reasoning behind a change go in its commit
   message.

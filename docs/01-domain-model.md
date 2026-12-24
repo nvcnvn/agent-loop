@@ -93,7 +93,7 @@ draft -> active -> deprecated -> disabled
 active -> deprecated
 ```
 
-The definition is a graph of stages (see `docs/04-contracts-and-tests.md` §3). Each stage names
+The definition is a graph of stages (see `docs/04-contracts.md` §3). Each stage names
 its agent steps and may declare its dependencies, a retry policy, a timeout, a hand-back to an
 earlier stage, a stop condition, an output schema and approval gates; the workflow declares an
 input schema. Agents declare their allowed tools and child agents.
@@ -276,7 +276,7 @@ Visibility classes:
 - `audit`: immutable operational record
 
 Which roles read which visibility is the deployment's `visibility` setting (see
-`docs/04-contracts-and-tests.md` §1).
+`docs/04-contracts.md` §1).
 
 Rules:
 - Events are append-only.
