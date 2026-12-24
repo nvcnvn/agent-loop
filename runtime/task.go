@@ -130,6 +130,8 @@ type taskSpec struct {
 	retry     RetryPolicy
 	schema    *jsonschema.Schema
 	rawSchema json.RawMessage
+	// background is the name the delegating agent knows the task by, when it does not wait for it.
+	background string
 }
 
 // key is what the task is found by when its run is resumed.
@@ -301,9 +303,11 @@ func (o *Orchestrator) attemptTask(ctx context.Context, runID core.RunID, in Sta
 
 // agentLoop calls the model and the tools it asks for until the model answers.
 // With prior, it goes on after the last model reply and tool results stored.
-func (o *Orchestrator) agentLoop(ctx context.Context, runID core.RunID, in StartRunInput, spec taskSpec, taskID core.TaskID, prior *taskProgress) (string, error) {
+func (o *Orchestrator) agentLoop(ctx context.Context, runID core.RunID, in StartRunInput, spec taskSpec, taskID core.TaskID, prior *taskProgress) (_ string, err error) {
 	agent := spec.agent
 	at := in.scope(runID, taskID)
+	ctx, delegator := o.newDelegator(ctx, in, spec, at, prior)
+	defer func() { err = delegator.close(err) }()
 	if err := o.openLoops(ctx, at); err != nil {
 		return "", err
 	}
@@ -324,6 +328,9 @@ func (o *Orchestrator) agentLoop(ctx context.Context, runID core.RunID, in Start
 		if reply != nil {
 			loops--
 		}
+		for _, call := range prior.background {
+			delegator.start(call)
+		}
 		if loops < agent.MaxToolLoops {
 			messages = withoutAnswerNow(messages)
 		}
@@ -333,7 +340,7 @@ func (o *Orchestrator) agentLoop(ctx context.Context, runID core.RunID, in Start
 	allowed := map[string]allowedTool{}
 	policies := o.toolPolicies(in)
 	for _, name := range agent.Tools {
-		if name == delegateTool || name == askHumanTool {
+		if builtinTool(name) {
 			continue
 		}
 		reg, slot, ok := o.registryFor(in.TenantID, name)
@@ -373,39 +380,20 @@ func (o *Orchestrator) agentLoop(ctx context.Context, runID core.RunID, in Start
 	hasChild := slices.ContainsFunc(agent.Children, func(c string) bool { _, ok := in.agents[c]; return ok })
 	if hasChild && spec.depth < in.Limits.MaxDepth {
 		toolSpecs = append(toolSpecs, delegateSpec(agent, in.agents))
-		builtins[delegateTool] = tool.ExecutorFunc(func(ctx context.Context, call tool.Call) (tool.Result, error) {
-			var req struct {
-				Agent string `json:"agent"`
-				Task  string `json:"task"`
+		builtins[delegateTool] = tool.ExecutorFunc(delegator.delegate)
+		if agent.Background {
+			toolSpecs = append(toolSpecs, backgroundSpec)
+			builtins[backgroundTool] = tool.ExecutorFunc(delegator.control)
+			if o.replay != nil {
+				builtins[backgroundTool] = o.replay
 			}
-			if err := json.Unmarshal(call.Input, &req); err != nil {
-				return tool.Result{}, err
-			}
-			child, ok := in.agents[req.Agent]
-			if !ok || !slices.Contains(agent.Children, req.Agent) {
-				return tool.Result{}, fmt.Errorf("%w: %s may not delegate to %q", core.ErrPolicyDenied, agent.Name, req.Agent)
-			}
-			delegations := "delegate:" + string(taskID)
-			if stalled, n := o.LoopDet.ObserveReply(runID, delegations, req.Agent+" "+req.Task); stalled {
-				err := fmt.Errorf("%w: agent %s delegated %d near-identical tasks", errLoopDetected, agent.Name, n)
-				if err := o.onLoop(ctx, at, delegations, map[string]any{"kind": "repeated_delegation", "agent": agent.Name, "count": n}, err); err != nil {
-					return tool.Result{}, err
-				}
-			}
-			out, err := o.runTask(ctx, runID, in, taskSpec{
-				stage: spec.stage, agent: child, prompt: req.Task, parent: taskID, step: call.StepID, place: call.ID, spawnedBy: core.AgentPrincipal(agent.Name), depth: spec.depth + 1,
-			}, false)
-			if err != nil {
-				return tool.Result{}, err
-			}
-			return tool.Result{Output: mustJSON(map[string]string{"agent": req.Agent, "answer": out})}, nil
-		})
+		}
 	}
 
 	if len(spec.images) > 0 || len(toolSpecs) > 0 {
 		caps, err := agent.Provider.Capabilities(ctx, agent.Model)
 		if err != nil {
-			return "", fmt.Errorf("%w capabilities: %w", errModelCall, err)
+			return "", fmt.Errorf("%w capabilities: %w", errModelCall, o.redactErr(err))
 		}
 		if len(spec.images) > 0 && !caps.Vision {
 			return "", fmt.Errorf("agent %s: model %s does not accept images: %w", agent.Name, agent.Model, model.ErrUnsupported)
@@ -417,12 +405,26 @@ func (o *Orchestrator) agentLoop(ctx context.Context, runID core.RunID, in Start
 
 	// hear adds what people wrote to the run meanwhile, after which the agent has all its tool loops again.
 	hear := func() (bool, error) {
-		h, err := o.hear(ctx, at, messages, read)
+		h, err := o.hear(ctx, at, spec.step, messages, read)
 		if err != nil || len(h.turns) == 0 {
 			return false, err
 		}
 		messages, read, loops = append(withoutAnswerNow(messages), h.turns...), h.through, 0
 		return true, nil
+	}
+	// news is hear for an agent that gave out background tasks and has nothing else to do: it waits while they run.
+	news := func() (bool, error) {
+		for len(delegator.tasks) > 0 {
+			idle := delegator.idle() || o.replay != nil
+			if ctx.Err() != nil { // also when a background task stopped the run
+				return false, ctx.Err()
+			}
+			if more, err := hear(); more || err != nil || idle {
+				return more, err
+			}
+			delegator.wait(ctx, read)
+		}
+		return false, nil
 	}
 	for ; loops <= agent.MaxToolLoops; loops++ {
 		if err := o.betweenSteps(ctx, runID); err != nil {
@@ -474,6 +476,12 @@ func (o *Orchestrator) agentLoop(ctx context.Context, runID core.RunID, in Start
 			messages = append(messages, toolMessages...)
 			continue
 		}
+		if more, err := news(); err != nil {
+			return "", err
+		} else if more {
+			loops = -1
+			continue
+		}
 		content := resp.Message.Content
 		if spec.schema != nil {
 			if err := validateJSON(spec.schema, content); err != nil {
@@ -497,7 +505,7 @@ func (o *Orchestrator) agentLoop(ctx context.Context, runID core.RunID, in Start
 			loops = -1
 			continue
 		}
-		return content, o.completeTask(ctx, at, agent.Name, content, last)
+		return content, o.completeTask(ctx, at, spec, content, last)
 	}
 	return "", exceededLoops(agent)
 }
@@ -526,10 +534,19 @@ func afterPrompt(messages []model.Message, prompt string) int {
 	return len(messages)
 }
 
-func (o *Orchestrator) completeTask(ctx context.Context, at scope, agent, content string, partial bool) error {
+func (o *Orchestrator) completeTask(ctx context.Context, at scope, spec taskSpec, content string, partial bool) error {
+	agent := spec.agent.Name
 	output, answer, completed := map[string]any{"content": content}, map[string]any{"agent": agent, "content": content}, map[string]any{"agent": agent}
 	if partial {
 		output["partial"], answer["partial"], completed["partial"] = true, true, true
+	}
+	events := []core.Event{
+		at.event(core.EvAgentMessage, core.VisibilityPublic, answer),
+		at.event(core.EvTaskCompleted, core.VisibilityInternal, completed),
+	}
+	if spec.background != "" {
+		to := scope{tenant: at.tenant, session: at.session, run: at.run, task: spec.parent, step: spec.step}
+		events = append(events, backgroundNews(to, spec, core.TaskCompleted, " is done:\n"+content))
 	}
 	return o.commit(ctx, store.Change{
 		RunID: at.run,
@@ -537,40 +554,6 @@ func (o *Orchestrator) completeTask(ctx context.Context, at scope, agent, conten
 		Messages: []store.MessageProjection{{
 			SessionID: at.session, RunID: at.run, Role: "assistant:" + agent, Visibility: core.VisibilityPublic, Content: content,
 		}},
-		Events: []core.Event{
-			at.event(core.EvAgentMessage, core.VisibilityPublic, answer),
-			at.event(core.EvTaskCompleted, core.VisibilityInternal, completed),
-		},
+		Events: events,
 	})
-}
-
-// delegateTool is the built-in tool an agent with children calls to hand
-// them tasks. It is also its tool ID, which no registered tool can have.
-const delegateTool = "delegate"
-
-func delegateSpec(agent Agent, agents map[string]Agent) model.ToolSpec {
-	desc := "Give a task to another agent and get its answer. The agents you can give tasks to:"
-	var present []string
-	for _, name := range agent.Children {
-		if _, ok := agents[name]; !ok {
-			continue
-		}
-		present = append(present, name)
-		desc += "\n- " + name
-		if role := agents[name].Role; role != "" {
-			desc += ": " + role
-		}
-	}
-	return model.ToolSpec{
-		Name:        delegateTool,
-		Description: desc,
-		InputSchema: mustJSON(map[string]any{
-			"type": "object",
-			"properties": map[string]any{
-				"agent": map[string]any{"type": "string", "enum": present},
-				"task":  map[string]any{"type": "string", "description": "everything the agent needs to know to do the task"},
-			},
-			"required": []string{"agent", "task"},
-		}),
-	}
 }

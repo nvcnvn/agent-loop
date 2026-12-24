@@ -30,7 +30,9 @@ type Agent struct {
 	Provider     model.Provider `json:"-"`
 	Tools        []string       `json:"tools,omitempty"`    // tool names from the tool registry the agent may call
 	Children     []string       `json:"children,omitempty"` // agents it may hand tasks to with the delegate tool
-	MaxToolLoops int            `json:"max_tool_loops,omitempty"`
+	// Background lets the agent delegate tasks without waiting for their answers, which then come as messages.
+	Background   bool `json:"background,omitempty"`
+	MaxToolLoops int  `json:"max_tool_loops,omitempty"`
 	// AskHuman gives the agent the ask_human tool, whose answer is the next message posted to the session.
 	AskHuman bool `json:"ask_human,omitempty"`
 	// Timeout bounds each attempt of a task the agent runs; zero means no bound.

@@ -39,7 +39,7 @@ Primary goals:
 The framework must:
 - [x] Run several agents in one run as workflow stages.
 - [x] Spawn sub-agents from a parent agent at runtime (the `delegate` tool; each delegated task
-  records its parent task and depth).
+  records its parent task and depth), waiting for its answer or going on meanwhile (`background`).
 - [x] Support sequential and concurrent execution (sequential and parallel stages).
 - [x] Support mixed graph-style execution (stages declare `depends_on`; independent stages run concurrently).
 - [x] Allow workflow templates such as:

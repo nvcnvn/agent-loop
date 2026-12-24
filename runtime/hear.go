@@ -16,19 +16,22 @@ type heard struct {
 	through int64
 }
 
-// hear returns what people wrote to the run after the sequence after, for the agent of a task whose conversation is messages.
-func (o *Orchestrator) hear(ctx context.Context, at scope, messages []model.Message, after int64) (heard, error) {
+// hear returns what people wrote to the run after the sequence after, and other agents to this one, for the agent
+// of a task whose conversation is messages, and which the delegate call step gave it, if one did.
+func (o *Orchestrator) hear(ctx context.Context, at scope, step core.StepID, messages []model.Message, after int64) (heard, error) {
 	h := heard{through: after}
 	if o.replay != nil {
 		h.turns = o.replay.hear(at.task, messages)
 		return h, nil
 	}
-	events, err := o.Store.ListRunEvents(ctx, at.tenant, at.run, h.through, 0, core.EvHumanMessage)
+	events, err := o.Store.ListRunEvents(ctx, at.tenant, at.run, h.through, 0, core.EvHumanMessage, core.EvTaskMessage)
 	if err != nil {
 		return h, fmt.Errorf("messages to the run: %w", err)
 	}
 	for _, ev := range events {
-		h.add(ev)
+		if isFor(ev, at.task, step) {
+			h.add(ev)
+		}
 	}
 	return h, nil
 }

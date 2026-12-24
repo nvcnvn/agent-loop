@@ -816,6 +816,7 @@ func TestUnsupportedCapabilityFailsBeforeModelCall(t *testing.T) {
 func FuzzDelegateArguments(f *testing.F) {
 	f.Add([]byte(`{"agent":"helper","task":"look it up"}`))
 	f.Add([]byte(`{"agent":"lead","task":"recurse"}`))
+	f.Add([]byte(`{"agent":"helper","task":"look it up","background":"true"}`))
 	f.Add([]byte(`{"agent":1}`))
 	f.Add([]byte(`[]`))
 	f.Fuzz(func(t *testing.T, input []byte) {

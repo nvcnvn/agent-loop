@@ -375,6 +375,20 @@ but not lift them, and a `default` above `max` is capped to it.
   concurrently, up to `max_concurrent`. A delegated task counts as a tool call and a sub-agent; an
   exhausted budget pauses the run. A call naming an agent outside `children` is refused back to the
   model, and agents at depth `max_depth` are not offered the tool.
+- With `"background": true` too, `delegate` also takes `"background": true`. The call then returns
+  `{"agent", "background": "<agent>-<n>"}` at once, and the agent goes on. How the task ended (its
+  answer, its failure or its cancellation) reaches the agent as a message before its next model
+  call. An agent that replies without calling a tool while such tasks run is asked again when one
+  ends or a person writes; its answer, which only then must match the output schema, counts once
+  none is running. Meanwhile it spends no run time, but keeps its place among the `max_concurrent`
+  agents of a parallel stage. When the tasks wait for people too, the run gives up its slot like any
+  other that waits, and the agent hears what people write once one of them has answered. At most
+  `max_concurrent` of one agent's background tasks run at a time. They stop when the agent's own
+  task fails, and a budget or loop limit that one of them reaches stops the run as anywhere else.
+- The built-in `background_task` tool of such an agent takes `{"task", "action", "message"}`:
+  `check` returns the task's status and last step, `cancel` stops it, and `message` tells its agent
+  something, which reads it before its next model call. One that is giving its answer has no next
+  call, and the answer comes without regard to the message.
 
 Tenants define more agents over the API, in the same JSON without `name` (taken from the path):
 - `GET /v1/agents` lists the agents the caller's runs may use, the file's (`"source": "config"`)
@@ -613,8 +627,8 @@ Decide v1 deployment mode explicitly:
   `mcp_servers`) and the tenant's own (`Orchestrator.TenantTools`, the file's `tenant_mcp_servers`
   keyed by tenant ID). A tenant's own tool replaces a shared one of the same name for that tenant,
   takes its own `per_tool` concurrency slots, and is invisible to other tenants' runs, agent
-  definitions and `/v1/debug/tools`. The built-in `delegate` and `ask_human` names are reserved: a
-  registry tool of either name is never offered. `tenant_tool_policies` (keyed by tenant ID) applies
+  definitions and `/v1/debug/tools`. The built-in `delegate`, `background_task` and `ask_human` names are
+  reserved: a registry tool with one of them is never offered. `tenant_tool_policies` (keyed by tenant ID) applies
   on top of the file's `tool_policy`, and a workflow's on top of both
 - secrets: tools ask `tool.Call.Secrets` for credentials by name. `cmd/agent-loop` reads them from
   `$AGENT_LOOP_SECRETS_DIR/<tenant>/<name>`, else `$AGENT_LOOP_SECRETS_DIR/<name>` (a mounted secret

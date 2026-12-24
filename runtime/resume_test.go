@@ -27,7 +27,8 @@ type dyingStore struct {
 	once  bool
 	mu    sync.Mutex
 	left  int
-	stall bool // renews no lease
+	stall bool   // renews no lease
+	last  string // it dies after storing an event with this text
 }
 
 // claimOnceFree claims the run when the lease of the process executing it has passed.
@@ -66,6 +67,9 @@ func (d *dyingStore) Commit(ctx context.Context, c store.Change) ([]core.Event, 
 	d.left--
 	if d.left == -1 || d.left < 0 && !d.once {
 		return nil, errDied
+	}
+	if d.last != "" && slices.ContainsFunc(c.Events, func(ev core.Event) bool { return strings.Contains(string(ev.Payload), d.last) }) {
+		d.left = 0
 	}
 	return d.Store.Commit(ctx, c)
 }

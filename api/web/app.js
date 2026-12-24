@@ -69,6 +69,7 @@ const eventTypes = [
   "artifact_created",
   "task_spawned",
   "task_completed",
+  "task_message_created",
   "run_state_changed",
   "error_recorded",
 ];

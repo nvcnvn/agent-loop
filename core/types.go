@@ -112,6 +112,7 @@ const (
 	EvArtifact        = "artifact_created"
 	EvTaskSpawned     = "task_spawned"
 	EvTaskCompleted   = "task_completed"
+	EvTaskMessage     = "task_message_created" // from one agent of a run to another
 	EvRunStateChanged = "run_state_changed"
 	EvError           = "error_recorded"
 )

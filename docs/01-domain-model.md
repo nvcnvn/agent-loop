@@ -60,8 +60,9 @@ Rules:
 ### Agent Definition
 
 An agent is a configured reasoning unit, not an execution instance: a `name`, `role`,
-`instructions`, `model`, the `tools` it may call, the `children` it may delegate to,
-`max_tool_loops`, a per-attempt `timeout` and whether it may `ask_human`.
+`instructions`, `model`, the `tools` it may call, the `children` it may delegate to
+(in the `background` if set), `max_tool_loops`, a per-attempt `timeout` and whether it may
+`ask_human`.
 
 Agents come from the server's config file, shared by every tenant and changed only by a restart,
 or from a tenant: defined over the API by its admins, stored as JSON with a `version` that each
@@ -265,6 +266,7 @@ Event categories:
 - `artifact_created`
 - `task_spawned`
 - `task_completed`
+- `task_message_created`, from one agent of a run to another
 - `run_state_changed`
 - `error_recorded`
 

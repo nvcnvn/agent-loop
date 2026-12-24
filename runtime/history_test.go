@@ -204,7 +204,7 @@ type notifyingGate struct{ asked chan struct{} }
 
 func (notifyingGate) Name() string { return "gate" }
 func (notifyingGate) Capabilities(context.Context, string) (model.Capabilities, error) {
-	return model.Capabilities{}, nil
+	return model.Capabilities{ToolCalling: true}, nil
 }
 func (g notifyingGate) Chat(ctx context.Context, _ model.ChatRequest) (model.ChatResponse, error) {
 	g.asked <- struct{}{}

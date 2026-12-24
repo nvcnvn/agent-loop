@@ -50,6 +50,9 @@
 4. Exhaust per-workflow concurrency and verify excess tasks wait rather than start.
 5. An agent still calling tools at its `max_tool_loops` answers with what it has, once, also when its
    process dies meanwhile (`TestAgentOutOfToolLoopsAnswersWithWhatItHas`).
+6. An agent goes on while tasks it delegated in the background run, hears each answer once, also
+   when its process dies meanwhile, and finishes after the last
+   (`TestAgentGoesOnWhileItsBackgroundTasksRun`).
 
 ## Tool Calling
 

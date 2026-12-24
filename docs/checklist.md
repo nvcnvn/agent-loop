@@ -9,8 +9,8 @@ concurrency**, **PostgreSQL for everything it can do**.
 
 The shape is right. Agents called as tools (`delegate`), a small stage graph stored as data, an
 append-only event log and leases in Postgres are where other projects arrived after trying more
-complicated designs. The gaps are in what happens when someone wants to change a run that is already
-going.
+complicated designs. The gaps are in how much someone must write to use it, and in how they know it
+works.
 
 | Project | What it teaches |
 | --- | --- |
@@ -29,13 +29,7 @@ Do the groups in order; each relies on the ones before it. *Tested* means a thro
 the behaviour; *read* means it was found in the code. Sizes: S under a day of a person's work, M a few
 days, L a week or more.
 
-### 1. Steer a run that is going
-
-- [ ] Delegate without blocking (L, read). Add `background` to `delegate`, returning a task ID, with
-  tools to check, wait for, message and cancel that task. The answer reaches the parent as such a
-  message, and a parked parent gives up its slot.
-
-### 2. Less to write and less to read
+### 1. Less to write and less to read
 
 - [ ] Typed tools (M, read). A tool needs hand-written JSON Schema and decodes its own JSON. Add
   `tool.New(name, description, func(ctx, In) (Out, error))`, deriving both schemas from the types; keep
@@ -52,7 +46,7 @@ days, L a week or more.
   lists interfaces such as `Scheduler`, and the README and `04` still tell the project's history.
   Describe only what exists.
 
-### 3. Know that it works
+### 2. Know that it works
 
 - [ ] A small `eval` command (M). Run recorded cases several times against a live model, check the end
   state in code, and report success, tokens, cost and time for two configurations side by side, one of

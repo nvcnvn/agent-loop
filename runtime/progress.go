@@ -44,20 +44,24 @@ type toolUse struct {
 // taskProgress is how far a task got.
 type taskProgress struct {
 	store.Task
-	taken    bool // this execution continues or uses it
-	spawned  core.EventID
-	asked    core.StepID         // its last model call
-	replies  int                 // the agent's model calls that completed
-	messages []model.Message     // the conversation its last model call was asked with
-	reply    *model.ChatResponse // the answer to it, once it completed
-	heard    int64               // the sequence of the last message to the run in that conversation
-	forgiven int                 // failed attempts that do not count, as a person resumed the run after them
-	calls    []*callProgress     // the reply's tool calls, once they were scheduled, in its order
+	taken      bool // this execution continues or uses it
+	spawned    core.EventID
+	asked      core.StepID          // its last model call
+	replies    int                  // the agent's model calls that completed
+	messages   []model.Message      // the conversation its last model call was asked with
+	reply      *model.ChatResponse  // the answer to it, once it completed
+	heard      int64                // the sequence of the last message to the run in that conversation
+	forgiven   int                  // failed attempts that do not count, as a person resumed the run after them
+	background []delegated          // its delegate calls that did not wait
+	told       map[core.StepID]bool // its calls whose message to an agent is stored: how a background task ended, or a word to one
+	calls      []*callProgress      // the reply's tool calls, once they were scheduled, in its order
 }
 
 // callProgress is how far a tool call got.
 type callProgress struct {
 	step    core.StepID
+	tool    string
+	input   json.RawMessage
 	started time.Time
 	done    bool
 	content string // what the model is told, once it is done
@@ -142,7 +146,15 @@ func (o *Orchestrator) loadProgress(ctx context.Context, run store.Run) (*progre
 				continue
 			}
 		case core.EvToolScheduled:
-			c := &callProgress{step: ev.StepID}
+			var call struct {
+				Tool  string
+				Input json.RawMessage
+			}
+			if err := json.Unmarshal(ev.Payload, &call); err != nil {
+				bad = cmp.Or(bad, fmt.Errorf("%w %s: %w", errUnreadable, ev.ID, err))
+				continue
+			}
+			c := &callProgress{step: ev.StepID, tool: call.Tool, input: call.Input}
 			steps[ev.StepID] = c
 			t.calls = append(t.calls, c)
 			p.called++
@@ -152,7 +164,13 @@ func (o *Orchestrator) loadProgress(ctx context.Context, run store.Run) (*progre
 					bad = cmp.Or(bad, fmt.Errorf("%w %s: %w", errUnreadable, ev.ID, err))
 					continue
 				}
+				t.addDelegated(c)
 			}
+		case core.EvTaskMessage:
+			if t.told == nil {
+				t.told = map[core.StepID]bool{}
+			}
+			t.told[ev.StepID] = true
 		case core.EvSystem:
 			var s struct{ Event, Stage, Kind string }
 			if json.Unmarshal(ev.Payload, &s) != nil {
@@ -381,6 +399,18 @@ func (t *taskProgress) addModelEvent(ev core.Event) error {
 	t.reply = h.Response
 	t.replies++
 	return nil
+}
+
+// addDelegated notes c if it is a delegate call that got the name of a background task.
+func (t *taskProgress) addDelegated(c *callProgress) {
+	var got struct{ Background string }
+	if c.tool != delegateTool || !c.done || json.Unmarshal([]byte(c.content), &got) != nil || got.Background == "" {
+		return
+	}
+	call := delegated{name: got.Background, step: c.step}
+	if json.Unmarshal(c.input, &call.delegation) == nil && call.inBackground() {
+		t.background = append(t.background, call)
+	}
 }
 
 func (p *progress) addToolEvent(c *callProgress, ev core.Event) error {

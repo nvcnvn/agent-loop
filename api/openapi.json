@@ -963,6 +963,7 @@
           "model": {"type": "string"},
           "tools": {"type": "array", "items": {"type": "string"}},
           "children": {"type": "array", "items": {"type": "string"}},
+          "background": {"type": "boolean"},
           "max_tool_loops": {"type": "integer"},
           "ask_human": {"type": "boolean"},
           "timeout": {"$ref": "#/components/schemas/Duration"}
@@ -978,6 +979,7 @@
           "model": {"type": "string"},
           "tools": {"type": "array", "items": {"type": "string"}},
           "children": {"type": "array", "items": {"type": "string"}},
+          "background": {"type": "boolean"},
           "max_tool_loops": {"type": "integer"},
           "ask_human": {"type": "boolean"},
           "timeout": {"$ref": "#/components/schemas/Duration"},

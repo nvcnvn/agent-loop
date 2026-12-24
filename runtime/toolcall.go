@@ -192,6 +192,9 @@ func (o *Orchestrator) planToolCalls(ctx context.Context, at scope, calls []mode
 		return nil, err
 	}
 	for _, tc := range calls {
+		if tc.Name == backgroundTool { // the same check can get another answer
+			continue
+		}
 		stalled, count := o.LoopDet.Observe(at.run, tc.Name, hashInput(tc.Input))
 		if !stalled {
 			continue
@@ -228,7 +231,7 @@ func (o *Orchestrator) planToolCall(at scope, tc model.ToolCall, started bool, a
 		Secrets:        o.toolSecrets(),
 	}}
 	if exec, ok := builtins[tc.Name]; ok {
-		p.call.Tool, p.exec, p.builtin, p.runParallel = core.ToolDefinition{ID: core.ToolID(tc.Name), Name: tc.Name}, exec, true, tc.Name == delegateTool
+		p.call.Tool, p.exec, p.builtin, p.runParallel = core.ToolDefinition{ID: core.ToolID(tc.Name), Name: tc.Name}, exec, true, tc.Name == delegateTool && !delegatesInBackground(tc)
 		return p
 	}
 	t, ok := allowed[tc.Name]
