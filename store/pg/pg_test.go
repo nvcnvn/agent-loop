@@ -19,6 +19,7 @@ import (
 	"errors"
 	"os"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -263,32 +264,6 @@ func TestPg_ApprovalResolveRoundtrip(t *testing.T) {
 	}
 }
 
-func TestPg_ListUnfinishedRuns(t *testing.T) {
-	s := freshStore(t)
-	ctx := context.Background()
-	sid, _ := s.CreateSession(ctx, store.Session{TenantID: core.DefaultTenant, CreatedBy: core.DefaultPrincipal})
-	want := map[core.RunID]bool{}
-	for _, status := range []core.RunStatus{core.RunQueued, core.RunRunning, core.RunAwaitingApproval, core.RunSucceeded, core.RunFailed, core.RunCanceled, core.RunTimedOut} {
-		id, err := s.CreateRun(ctx, store.Run{TenantID: core.DefaultTenant, SessionID: sid, Status: status})
-		if err != nil {
-			t.Fatal(err)
-		}
-		want[id] = !status.Terminal()
-	}
-	runs, err := s.ListUnfinishedRuns(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(runs) != 3 {
-		t.Fatalf("got %d unfinished runs want 3", len(runs))
-	}
-	for _, r := range runs {
-		if !want[r.ID] {
-			t.Fatalf("finished run %s (%s) listed", r.ID, r.Status)
-		}
-	}
-}
-
 func TestPg_CancelRunApprovals(t *testing.T) {
 	s := freshStore(t)
 	ctx := context.Background()
@@ -413,21 +388,29 @@ func TestPg_EndToEndRunOverREST(t *testing.T) {
 	}
 }
 
-// failOnce loses one commit, the first that fail picks.
+// failOnce loses one commit, the first that fail picks, and claims no run after it.
 type failOnce struct {
 	store.Store
-	once sync.Once
-	fail func(store.Change) bool
+	failed atomic.Bool
+	once   sync.Once
+	fail   func(store.Change) bool
 }
 
 func (f *failOnce) Commit(ctx context.Context, c store.Change) (_ []core.Event, err error) {
 	if f.fail(c) {
-		f.once.Do(func() { err = errors.New("connection lost") })
+		f.once.Do(func() { err = errors.New("connection lost"); f.failed.Store(true) })
 	}
 	if err != nil {
 		return nil, err
 	}
 	return f.Store.Commit(ctx, c)
+}
+
+func (f *failOnce) NextRun(ctx context.Context, w store.Worker) (store.Claim, error) {
+	if f.failed.Load() {
+		return store.Claim{}, errors.New("connection lost")
+	}
+	return f.Store.NextRun(ctx, w)
 }
 
 func TestPg_ResumeAndReExecuteKeepToolOutput(t *testing.T) {
@@ -700,14 +683,17 @@ func TestPg_SealedColumns(t *testing.T) {
 	if _, err := plain.GetRun(ctx, core.DefaultTenant, rid); !errors.Is(err, pg.ErrSealed) {
 		t.Fatalf("a store without the key read a sealed run: %v", err)
 	}
-	unfinished, err := plain.ListUnfinishedRuns(ctx)
-	if !errors.Is(err, pg.ErrSealed) || len(unfinished) != 1 || unfinished[0].ID != oldRun {
-		t.Fatalf("unfinished runs without the key: %+v err=%v; want the plain run and ErrSealed", unfinished, err)
+	if _, err := plain.GetRun(ctx, core.DefaultTenant, oldRun); err != nil {
+		t.Fatalf("a store without the key read a plain run: %v", err)
 	}
 }
 
 func TestPg_Leases(t *testing.T) {
 	storetest.Leases(t, freshStore(t))
+}
+
+func TestPg_Queue(t *testing.T) {
+	storetest.Queue(t, func() store.Store { return freshStore(t) })
 }
 
 func TestPg_Commits(t *testing.T) {

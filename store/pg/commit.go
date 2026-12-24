@@ -62,6 +62,11 @@ func (s *Store) Commit(ctx context.Context, c store.Change) ([]core.Event, error
 			runs = append(runs, string(ev.RunID))
 		}
 	}
+	if c.Create != nil && c.Create.Owner == "" || c.Run.Release {
+		if _, err := tx.Exec(ctx, `SELECT pg_notify('`+runsChannel+`', '')`); err != nil {
+			return nil, mapErr(err)
+		}
+	}
 	if len(runs) > 0 {
 		if _, err := tx.Exec(ctx, `SELECT pg_notify('`+eventsChannel+`', r) FROM unnest($1::text[]) r`, runs); err != nil {
 			return nil, mapErr(err)

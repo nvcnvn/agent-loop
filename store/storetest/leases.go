@@ -19,6 +19,13 @@ func newSession(t *testing.T, s store.Store) core.SessionID {
 	return sid
 }
 
+func expire(t *testing.T, s store.Store, run core.RunID, c store.Claim) {
+	t.Helper()
+	if _, err := s.RenewClaim(context.Background(), run, c.Token, -time.Second); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // Leases checks a RunStore lets one owner at a time hold a run, until its
 // lease passes or it releases the run, and carries cancellation requests.
 func Leases(t *testing.T, s store.Store) {
@@ -97,6 +104,7 @@ func Leases(t *testing.T, s store.Store) {
 		if _, err := s.Commit(ctx, tc.change); err != nil {
 			t.Fatal(err)
 		}
+		expire(t, s, run, again)
 		if again, err = s.ClaimRun(ctx, core.DefaultTenant, run, "a", time.Minute); err != nil || again.Stalls != tc.want {
 			t.Fatalf("%+v after %+v, want %d stalls: %v", again, tc.change.Run, tc.want, err)
 		}
@@ -181,6 +189,7 @@ func Commits(t *testing.T, s store.Store) {
 	if tasks, _ := s.ListRunTasks(ctx, core.DefaultTenant, run); len(tasks) != 1 || tasks[0].Status != core.TaskCompleted || tasks[0].Error != "completed" {
 		t.Fatalf("tasks %+v", tasks)
 	}
+	expire(t, s, run, b)
 	if again, err := s.ClaimRun(ctx, core.DefaultTenant, run, "b", time.Minute); err != nil || again.Stalls != 0 {
 		t.Fatalf("stalls after progress: %+v %v", again, err)
 	} else if _, err := s.Commit(ctx, store.Change{

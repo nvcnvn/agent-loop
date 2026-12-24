@@ -11,10 +11,12 @@ import (
 )
 
 // Notification channels: Append notifies eventsChannel with the run ID of new
-// events, and resolving approvals notifies approvalsChannel with the approval ID.
+// events, resolving approvals notifies approvalsChannel with the approval ID, and
+// a run that may have become claimable notifies runsChannel.
 const (
 	eventsChannel    = "agentloop_events"
 	approvalsChannel = "agentloop_approvals"
+	runsChannel      = "agentloop_runs"
 )
 
 // notifier holds one connection, outside the pool, that LISTENs on the
@@ -112,7 +114,7 @@ func (n *notifier) listenOnce(ctx context.Context) error {
 		return err
 	}
 	defer conn.Close(context.Background())
-	for _, channel := range []string{eventsChannel, approvalsChannel} {
+	for _, channel := range []string{eventsChannel, approvalsChannel, runsChannel} {
 		if _, err := conn.Exec(connecting, "LISTEN "+pgx.Identifier{channel}.Sanitize()); err != nil {
 			return err
 		}

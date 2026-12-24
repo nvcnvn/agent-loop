@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -308,10 +309,24 @@ func TestToolGroupBoundedByMaxConcurrent(t *testing.T) {
 	}
 }
 
+// modelCalled waits until the run has called a model.
+func modelCalled(ctx context.Context, t *testing.T, s store.Store, run core.RunID) {
+	t.Helper()
+	for {
+		events, _ := s.ListRunEvents(ctx, core.DefaultTenant, run, 0, 0)
+		if slices.ContainsFunc(events, func(ev core.Event) bool { return ev.Type == core.EvModelStarted }) {
+			return
+		}
+		if time.Sleep(time.Millisecond); ctx.Err() != nil {
+			t.Fatal("no model was called")
+		}
+	}
+}
+
 // Acceptance: §Observability and Operations #3 – graceful shutdown drains runs.
 func TestShutdownDrainsRuns(t *testing.T) {
 	release := make(gateProvider)
-	orch, _, sid := setup(t, []runtime.Agent{{Name: "gated", Model: "m", Provider: release}})
+	orch, s, sid := setup(t, []runtime.Agent{{Name: "gated", Model: "m", Provider: release}})
 	ctx, cancel := waitCtx()
 	defer cancel()
 	in := runtime.StartRunInput{SessionID: sid, Workflow: runtime.Workflow{Stages: []runtime.Stage{{Name: "s", Agents: []runtime.AgentStep{{Name: "gated", Prompt: "x"}}}}}}
@@ -319,6 +334,7 @@ func TestShutdownDrainsRuns(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	modelCalled(ctx, t, s, runID)
 	shutdown := make(chan error, 1)
 	go func() { shutdown <- orch.Shutdown(ctx) }()
 	for {
@@ -353,12 +369,7 @@ func TestShutdownCheckpointsRunsForRecovery(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for run, _ := s.GetRun(ctx, core.DefaultTenant, runID); run.Status != core.RunRunning; run, _ = s.GetRun(ctx, core.DefaultTenant, runID) {
-		if ctx.Err() != nil {
-			t.Fatal("run never started")
-		}
-		time.Sleep(time.Millisecond)
-	}
+	modelCalled(ctx, t, s, runID)
 	short, stop := context.WithTimeout(ctx, 30*time.Millisecond)
 	defer stop()
 	if err := orch.Shutdown(short); !errors.Is(err, context.DeadlineExceeded) {
@@ -398,12 +409,7 @@ func TestShutdownLeavesQueuedRunQueued(t *testing.T) {
 	defer cancel()
 	in := runtime.StartRunInput{SessionID: sid, Workflow: runtime.Workflow{Stages: []runtime.Stage{{Name: "s", Agents: []runtime.AgentStep{{Name: "gated", Prompt: "x"}}}}}}
 	first, _ := orch.StartRun(ctx, in)
-	for run, _ := s.GetRun(ctx, core.DefaultTenant, first); run.Status != core.RunRunning; run, _ = s.GetRun(ctx, core.DefaultTenant, first) {
-		if ctx.Err() != nil {
-			t.Fatal("run never started")
-		}
-		time.Sleep(time.Millisecond)
-	}
+	modelCalled(ctx, t, s, first)
 	queued, err := orch.StartRun(ctx, in)
 	if err != nil {
 		t.Fatal(err)
@@ -417,10 +423,6 @@ func TestShutdownLeavesQueuedRunQueued(t *testing.T) {
 		if run, err := s.GetRun(ctx, core.DefaultTenant, id); err != nil || run.Status != want {
 			t.Fatalf("run status=%s err=%v want %s", run.Status, err, want)
 		}
-	}
-	unfinished, _ := s.ListUnfinishedRuns(ctx)
-	if len(unfinished) != 2 {
-		t.Fatalf("unfinished runs=%d want 2", len(unfinished))
 	}
 }
 

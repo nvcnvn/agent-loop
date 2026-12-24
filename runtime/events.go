@@ -146,7 +146,7 @@ func (o *Orchestrator) write(ctx context.Context, st *runState, c store.Change) 
 	for i := range c.Events {
 		completeEvent(&c.Events[i])
 	}
-	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), max(o.Lease, time.Second))
+	ctx, cancel := o.writeTimeout(context.WithoutCancel(ctx))
 	defer cancel()
 	if _, err := o.Store.Commit(ctx, c); err != nil {
 		st.failed = fmt.Errorf("%w: %w", errStore, err)

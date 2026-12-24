@@ -75,7 +75,7 @@ func recoverOne(ctx context.Context, t *testing.T, o *runtime.Orchestrator) {
 
 func orchestrator(s store.Store, reg *tool.Registry, agents ...runtime.Agent) *runtime.Orchestrator {
 	o := runtime.NewOrchestrator(s, reg, agents)
-	o.Lease, o.IdleWarnAfter = 60*time.Millisecond, 0
+	o.Lease, o.IdleWarnAfter = leaseOn(s), 0
 	return o
 }
 
@@ -333,8 +333,8 @@ func TestClockRunsWhileAnythingWorks(t *testing.T) {
 				stage.Agents = append(stage.Agents, runtime.AgentStep{Name: a.Name, Prompt: "p"})
 			}
 			run := startRun(ctx, t, s, o, runtime.Workflow{Stages: []runtime.Stage{stage}}, core.Limits{MaxRuntime: 100 * time.Millisecond})
-			if res, _ := o.Wait(ctx, core.DefaultTenant, run); res.Status != core.RunTimedOut || res.Usage.Runtime < 100*time.Millisecond {
-				t.Fatalf("%+v", res)
+			if res, err := o.Wait(ctx, core.DefaultTenant, run); res.Status != core.RunTimedOut || res.Usage.Runtime < 100*time.Millisecond {
+				t.Fatalf("%+v: %v", res, err)
 			}
 		})
 	}

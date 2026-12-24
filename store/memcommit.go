@@ -68,6 +68,14 @@ func (m *MemStore) checkChange(c Change) error {
 	if c.Token != 0 && c.Token != token {
 		return fmt.Errorf("run %s: %w", c.RunID, ErrClaimLost)
 	}
+	if len(c.Run.WhileOpen) > 0 && m.runs[c.RunID].CancelRequested {
+		return fmt.Errorf("run %s is to be canceled: %w", c.RunID, core.ErrConflict)
+	}
+	for _, id := range c.Run.WhileOpen {
+		if a, ok := m.approvals[id]; !ok || a.approval.Status != "requested" {
+			return fmt.Errorf("approval %s is resolved: %w", id, core.ErrConflict)
+		}
+	}
 	for _, t := range c.Tasks {
 		if cur, ok := m.tasks[t.ID]; ok && cur.TenantID != t.TenantID {
 			return core.ErrNotFound
@@ -79,7 +87,7 @@ func (m *MemStore) checkChange(c Change) error {
 func (m *MemStore) createRun(r Run, now time.Time) {
 	r.QueuedAt, r.Status = orNow(r.QueuedAt, now), cmp.Or(r.Status, core.RunQueued)
 	if r.Owner != "" {
-		m.claims[r.ID] = Claim{Token: FirstToken}
+		m.claims[r.ID] = memClaim{Claim: Claim{Token: FirstToken}}
 	}
 	m.runs[r.ID] = r
 	if r.IdempotencyKey != "" {
@@ -108,6 +116,7 @@ func (m *MemStore) updateRun(c Change, now time.Time) {
 	if u.Release {
 		r.Owner, r.LeaseUntil = "", time.Time{}
 		claim.Token++
+		claim.wakeAt = u.WakeAt
 	}
 	if c.Advances() {
 		claim.Stalls = 0
@@ -115,6 +124,9 @@ func (m *MemStore) updateRun(c Change, now time.Time) {
 		claim.Stalls++
 	}
 	m.claims[c.RunID], m.runs[c.RunID] = claim, r
+	if r.Owner == "" {
+		m.signal()
+	}
 }
 
 func (m *MemStore) putTask(t Task, now time.Time) {
@@ -163,35 +175,6 @@ func (m *MemStore) appendEvent(ev core.Event, now time.Time) core.Event {
 		}
 	}
 	return ev
-}
-
-func (m *MemStore) ClaimRun(_ context.Context, tenant core.TenantID, id core.RunID, owner string, lease time.Duration) (Claim, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	r, ok := m.runs[id]
-	if !ok || r.TenantID != tenant {
-		return Claim{}, core.ErrNotFound
-	}
-	if r.Owner != "" && r.Owner != owner && time.Now().Before(r.LeaseUntil) {
-		return Claim{}, fmt.Errorf("run %s is held by %s: %w", id, r.Owner, core.ErrConflict)
-	}
-	claim := m.claims[id]
-	claim.Token++
-	r.Owner, r.LeaseUntil = owner, time.Now().Add(lease)
-	m.runs[id], m.claims[id] = r, claim
-	return claim, nil
-}
-
-func (m *MemStore) RenewClaim(_ context.Context, id core.RunID, token int64, lease time.Duration) (bool, error) {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	r, ok := m.runs[id]
-	if !ok || m.claims[id].Token != token {
-		return false, fmt.Errorf("run %s: %w", id, ErrClaimLost)
-	}
-	r.LeaseUntil = time.Now().Add(lease)
-	m.runs[id] = r
-	return r.CancelRequested, nil
 }
 
 // Append assigns sequence numbers atomically and fans out to subscribers.

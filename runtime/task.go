@@ -406,6 +406,9 @@ func (o *Orchestrator) agentLoop(ctx context.Context, runID core.RunID, in Start
 	}
 
 	for ; loops < agent.MaxToolLoops; loops++ {
+		if err := o.betweenSteps(ctx, runID); err != nil {
+			return "", err
+		}
 		if reply == nil {
 			var err error
 			if messages, err = o.compactTask(ctx, in, runID, taskID, spec.prompt, messages, loopStart); err != nil {
@@ -425,6 +428,9 @@ func (o *Orchestrator) agentLoop(ctx context.Context, runID core.RunID, in Start
 		reply, calls = nil, nil
 		messages = append(messages, resp.Message)
 		if len(resp.ToolCalls) > 0 {
+			if err := o.betweenSteps(ctx, runID); err != nil {
+				return "", err
+			}
 			toolMessages, err := o.runToolCalls(ctx, at, resp.ToolCalls, earlier, allowed, builtins, in.Limits.MaxConcurrent)
 			if err != nil {
 				return "", err

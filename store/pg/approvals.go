@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -75,26 +76,30 @@ func (s *Store) GetApproval(ctx context.Context, tenant core.TenantID, id core.A
 }
 
 func (s *Store) ResolveApproval(ctx context.Context, tenant core.TenantID, id core.ApprovalID, status string, by core.PrincipalID, resolution json.RawMessage) error {
-	tag, err := s.pool.Exec(ctx, `
-		WITH resolved AS (
+	return mapErr(pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		var run *string
+		err := tx.QueryRow(ctx, `
 			UPDATE approvals SET status=$3, resolution=$4, resolved_at=now(), resolved_by=$5
 			WHERE approval_id=$1 AND tenant_id=$2 AND status='requested'
 			  AND ($3 IN ('expired', 'canceled') OR expires_at IS NULL OR expires_at > now())
-			RETURNING approval_id)
-		SELECT pg_notify('`+approvalsChannel+`', approval_id::text) FROM resolved`,
-		string(id), string(tenant), status, nullableJSON(s.Sealer.json("approvals.resolution", resolution)), nullableUUID(string(by)),
-	)
-	if err != nil {
-		return mapErr(err)
-	}
-	if tag.RowsAffected() == 0 {
-		// Not found, already resolved, or expired.
-		if _, gerr := s.GetApproval(ctx, tenant, id); gerr != nil {
-			return gerr
+			RETURNING run_id`,
+			string(id), string(tenant), status, nullableJSON(s.Sealer.json("approvals.resolution", resolution)), nullableUUID(string(by)),
+		).Scan(&run)
+		if errors.Is(err, pgx.ErrNoRows) { // not found, already resolved, or expired
+			var exists bool
+			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT FROM approvals WHERE approval_id=$1 AND tenant_id=$2)`, string(id), string(tenant)).Scan(&exists); err != nil || !exists {
+				return cmp.Or(err, core.ErrNotFound)
+			}
+			return core.ErrConflict
 		}
-		return core.ErrConflict
-	}
-	return nil
+		if err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `SELECT pg_notify('`+approvalsChannel+`', $1)`, string(id)); err != nil || run == nil {
+			return err
+		}
+		return wakeRun(ctx, tx, *run)
+	}))
 }
 
 func (s *Store) CancelRunApprovals(ctx context.Context, tenant core.TenantID, run core.RunID) error {

@@ -321,8 +321,11 @@ func (o *Orchestrator) invokeTool(ctx, waiting context.Context, at scope, p *pla
 		}
 		return msg, serr
 	}
+	if err != nil && o.state(at.run).interrupted(ctx) { // the next execution finds out what became of the call
+		return model.Message{}, fmt.Errorf("tool %s: %w", call.Tool.Name, err)
+	}
 	if err != nil {
-		return fail(cmp.Or(costErr, err), costErr != nil || ctx.Err() != nil || o.state(at.run).interrupted(ctx) || errors.Is(err, errNotAsked) || errors.Is(err, core.ErrBudgetExceeded) || errors.Is(err, errLoopDetected))
+		return fail(cmp.Or(costErr, err), costErr != nil || ctx.Err() != nil || errors.Is(err, errNotAsked) || errors.Is(err, core.ErrBudgetExceeded) || errors.Is(err, errLoopDetected))
 	}
 	for _, a := range res.Artifacts {
 		if err := o.checkArtifactSize(cmp.Or(a.Name, call.Tool.Name), len(a.Content)); err != nil {

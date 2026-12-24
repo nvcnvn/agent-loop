@@ -41,7 +41,7 @@ func asker(t *testing.T, s store.Store, owner string, e *effects) *runtime.Orche
 			return answer("ok " + strings.Join(said, " "))
 		}),
 	}})
-	o.Owner, o.Lease, o.IdleWarnAfter = owner, 15*time.Millisecond, 0
+	o.Owner, o.Lease, o.IdleWarnAfter = owner, leaseOn(s), 0
 	return o
 }
 

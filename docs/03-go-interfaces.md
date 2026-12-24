@@ -214,12 +214,13 @@ func (o *Orchestrator) DeleteAgent(ctx context.Context, tenant core.TenantID, na
 // see, replacing shared ones of the same name; TenantPolicies adds a tool policy per tenant.
 // ListTools(tenant) lists what a tenant's runs may call.
 
-// Orchestrator.Owner and Lease lease each run to one process among those sharing a store;
-// Recover resumes every unfinished, unpaused run whose lease passed, bypassing MaxQueuedRuns, and
-// reports the runs the store cannot read without holding back the rest; KeepRecovering(ctx, every)
-// calls it periodically.
+// A run waits in the store's queue until a process claims it; Orchestrator.Owner and Lease lease it
+// to that process. StartRun and Resume claim what this process has room for. Serve claims whatever waits,
+// whichever process started it, until ctx ends; every process should run it. Recover does so once and
+// says how many runs now execute here. Shutdown hands them over between two steps.
+func (o *Orchestrator) Serve(ctx context.Context)
 func (o *Orchestrator) Recover(ctx context.Context) (int, error)
-func (o *Orchestrator) KeepRecovering(ctx context.Context, every time.Duration)
+func (o *Orchestrator) Shutdown(ctx context.Context) error
 
 // Compaction (Orchestrator.Compaction) summarizes session history when a run starts.
 type Compaction struct {
@@ -250,7 +251,8 @@ type Change struct {
     RunID     core.RunID
     Token     int64
     Create    *Run
-    Run       RunUpdate // status with its reason, usage, output; Release gives the claim up
+    Run       RunUpdate // status with its reason, usage, output; Release gives the claim up,
+                        // until WakeAt, and only WhileOpen approvals are all undecided
     Tasks     []Task
     Messages  []MessageProjection
     Approvals []Approval
@@ -290,8 +292,13 @@ type SessionStore interface {
 type RunStore interface {
     CreateRun(ctx context.Context, run Run) (core.RunID, error) // with an owner, that is claim FirstToken
     GetRun(ctx context.Context, tenantID core.TenantID, runID core.RunID) (Run, error)
-    ListUnfinishedRuns(ctx context.Context) ([]Run, error)
-    // ClaimRun makes owner the run's executor for lease (store clock) unless another owner's lease
+    // NextRun claims the run that is next for a worker: of the tenant with the fewest runs executing,
+    // the one queued longest, within the worker's caps; core.ErrNotFound when there is none.
+    // WaitingRuns counts the queued ones, and WatchRuns signals when there may be one to claim.
+    NextRun(ctx context.Context, w Worker) (Claim, error)
+    WaitingRuns(ctx context.Context) (int, error)
+    WatchRuns() (<-chan struct{}, func())
+    // ClaimRun makes owner the run's executor for lease (store clock) unless a process's lease
     // has not passed (core.ErrConflict). The claim says how many claims in a row before it ended
     // without a release or a stored model or tool result. RenewClaim extends the lease, or gives
     // ErrClaimLost, and reports whether cancellation was requested; RequestCancel asks for it.

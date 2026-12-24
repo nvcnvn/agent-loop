@@ -24,16 +24,41 @@ import (
 // With once, only the next commit is lost.
 type dyingStore struct {
 	store.Store
-	once bool
-	mu   sync.Mutex
-	left int
+	once  bool
+	mu    sync.Mutex
+	left  int
+	stall bool // renews no lease
+}
+
+// claimOnceFree claims the run when the lease of the process executing it has passed.
+func claimOnceFree(ctx context.Context, t *testing.T, s store.Store, run core.RunID, lease time.Duration) store.Claim {
+	t.Helper()
+	for {
+		claim, err := s.ClaimRun(ctx, core.DefaultTenant, run, "test", lease)
+		if err == nil {
+			return claim
+		}
+		if time.Sleep(time.Millisecond); ctx.Err() != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// leaseOn is short for a process that dies, as others wait for it to pass; one that lives must be able to renew it.
+func leaseOn(s store.Store) time.Duration {
+	if _, dies := s.(*dyingStore); dies {
+		return 15 * time.Millisecond
+	}
+	return time.Second
 }
 
 var errDied = errors.New("the process died")
 
 // stoppedHere reports whether err is Wait's for a run its process stopped before the end;
 // a Wait that starts after that is no longer told why.
-func stoppedHere(err error) bool { return errors.Is(err, errDied) || errors.Is(err, core.ErrNotFound) }
+func stoppedHere(err error) bool {
+	return errors.Is(err, errDied) || errors.Is(err, core.ErrNotFound) || errors.Is(err, store.ErrClaimLost)
+}
 
 func (d *dyingStore) Commit(ctx context.Context, c store.Change) ([]core.Event, error) {
 	d.mu.Lock()
@@ -51,7 +76,33 @@ func (d *dyingStore) RenewClaim(ctx context.Context, id core.RunID, token int64,
 	if d.left <= 0 && !d.once {
 		return false, errDied
 	}
+	if d.stall {
+		return false, nil
+	}
 	return d.Store.RenewClaim(ctx, id, token, lease)
+}
+
+func (d *dyingStore) dead() error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.left < 0 && !d.once {
+		return errDied
+	}
+	return nil
+}
+
+func (d *dyingStore) GetRun(ctx context.Context, tenant core.TenantID, id core.RunID) (store.Run, error) {
+	if err := d.dead(); err != nil {
+		return store.Run{}, err
+	}
+	return d.Store.GetRun(ctx, tenant, id)
+}
+
+func (d *dyingStore) NextRun(ctx context.Context, w store.Worker) (store.Claim, error) {
+	if err := d.dead(); err != nil {
+		return store.Claim{}, err
+	}
+	return d.Store.NextRun(ctx, w)
 }
 
 // replyFunc is a model whose reply depends only on the conversation, so asking it again after a restart gives the same one.
@@ -138,7 +189,7 @@ func supportDesk(t *testing.T, s store.Store, owner string, e *effects) *runtime
 		{Name: "helper", Model: "m", Provider: helper, Tools: []string{"lookup"}},
 		{Name: "writer", Model: "m", Provider: writer},
 	})
-	o.Owner, o.Lease, o.IdleWarnAfter = owner, 15*time.Millisecond, 0
+	o.Owner, o.Lease, o.IdleWarnAfter = owner, leaseOn(s), 0
 	return o
 }
 
@@ -155,7 +206,8 @@ func takeOver(ctx context.Context, t *testing.T, o *runtime.Orchestrator, run co
 		if err != nil {
 			t.Fatal(err)
 		}
-		if n == 1 {
+		// A process that lost only one write goes on with the run itself.
+		if r, err := o.Store.GetRun(ctx, core.DefaultTenant, run); n == 1 || err == nil && r.Status.Terminal() {
 			break
 		}
 		select {
@@ -273,7 +325,7 @@ func TestRunSurvivesDeathAtEveryStep(t *testing.T) {
 func oneAgent(t *testing.T, s store.Store, owner string, reply replyFunc, e *effects) *runtime.Orchestrator {
 	t.Helper()
 	o := runtime.NewOrchestrator(s, e.registry(t), []runtime.Agent{{Name: "a", Model: "m", Provider: reply, Tools: []string{"email", "lookup"}}})
-	o.Owner, o.Lease, o.IdleWarnAfter = owner, 15*time.Millisecond, 0
+	o.Owner, o.Lease, o.IdleWarnAfter = owner, leaseOn(s), 0
 	return o
 }
 
@@ -329,7 +381,7 @@ func TestRunThatKeepsKillingItsProcessFails(t *testing.T) {
 		o := oneAgent(t, &dyingStore{Store: s, left: 4}, fmt.Sprint("process ", deaths), reply, e)
 		for {
 			n, err := o.Recover(ctx)
-			if err != nil {
+			if err != nil && n == 0 { // with the run claimed, the process may die before it has looked for another
 				t.Fatal(err)
 			}
 			if stored, _ := s.GetRun(ctx, core.DefaultTenant, run); n == 1 || stored.Status.Terminal() {
@@ -337,7 +389,8 @@ func TestRunThatKeepsKillingItsProcessFails(t *testing.T) {
 			}
 			time.Sleep(2 * time.Millisecond)
 		}
-		if _, err := o.Wait(ctx, core.DefaultTenant, run); !stoppedHere(err) {
+		parked(ctx, t, o)
+		if r, _ := s.GetRun(ctx, core.DefaultTenant, run); r.Status.Terminal() {
 			break
 		}
 	}
@@ -351,6 +404,7 @@ func TestRunThatKeepsKillingItsProcessFails(t *testing.T) {
 	}
 	// Someone who fixed the cause can still resume it.
 	o := oneAgent(t, s, "fixed", reply, e)
+	go o.Serve(ctx) // the last process may still claim the run and die
 	if err := o.Resume(ctx, core.DefaultTenant, run, core.DefaultPrincipal); err != nil {
 		t.Fatal(err)
 	}
@@ -516,10 +570,12 @@ func TestResumeThatCannotBeStoredCountsNoUsage(t *testing.T) {
 	run := startAndDie(ctx, t, s, 8, reply, e, oneStage("a"))
 	second := oneAgent(t, &dyingStore{Store: s, once: true}, "second", reply, e)
 	lost := 0
-	for n := 0; n == 0; time.Sleep(2 * time.Millisecond) {
-		var err error
-		if n, err = second.Recover(ctx); err != nil {
+	for r := (store.Run{}); !r.Status.Terminal(); time.Sleep(2 * time.Millisecond) {
+		if _, err := second.Recover(ctx); err != nil {
 			lost++
+		}
+		if r, _ = s.GetRun(ctx, core.DefaultTenant, run); ctx.Err() != nil {
+			t.Fatalf("the run is %s", r.Status)
 		}
 	}
 	if lost != 1 {

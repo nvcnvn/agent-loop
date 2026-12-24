@@ -141,8 +141,8 @@ failed -> superseded    # new run attempt replaces it
 Rules:
 - `run.status` is a projection of the event stream, not the source of truth.
 - A run is resumable when no process holds its lease and it is unfinished, paused, failed or timed
-  out. Recovery after a restart, and the periodic recovery of every process, resumes unfinished runs
-  whose lease passed but leaves paused ones to a human.
+  out. Every process claims the unfinished runs that nobody holds, but leaves paused ones to a human.
+  A run that only waits for people is held by nobody.
   Resuming reuses the outputs of its completed stages and tasks, continues interrupted and failed
   tasks after their last stored step under the same task ID, and keeps its open approvals.
   Succeeded and canceled runs are final.

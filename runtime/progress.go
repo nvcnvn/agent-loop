@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"sync"
@@ -23,13 +24,15 @@ type progress struct {
 	tools  map[string]*toolUse
 	// approvals holds, per question key, those whose answer this execution may still need, oldest first.
 	approvals map[string][]*asked
+	withdrawn []*asked // by the runtime, so nobody refused and they are asked again
 	// drafting holds the stages whose hand-back loop stopped the run, passed how often a person had each go on after one.
-	drafting map[string]bool
-	passed   map[string]int
-	all      map[core.TaskID]*taskProgress
-	total    int             // tasks the run has created
-	called   int64           // tool calls it has made, retries included
-	open     []*taskProgress // tasks that had not ended
+	drafting  map[string]bool
+	passed    map[string]int
+	all       map[core.TaskID]*taskProgress
+	total     int             // tasks the run has created
+	ranBefore time.Duration   // how long the run ran before a person last resumed it
+	called    int64           // tool calls it has made, retries included
+	open      []*taskProgress // tasks that had not ended
 }
 
 type toolUse struct {
@@ -64,8 +67,11 @@ func taskKey(stage, agent, prompt string) string { return stage + "\x00" + agent
 // runReopened is the reason of the state change of an ended or paused run that someone resumed.
 const runReopened = "resumed"
 
+var errUnreadable = errors.New("unreadable event")
+
 // loadProgress reads the run's progress from its tasks and events. Tasks of a
-// completed stage are left out, as the stage's stored outputs stand for them.
+// completed stage are left out, as the stage's stored outputs stand for them. With an error that
+// is errUnreadable it returns what the other events say, enough to end the run.
 func (o *Orchestrator) loadProgress(ctx context.Context, run store.Run) (*progress, error) {
 	tasks, err := o.Store.ListRunTasks(ctx, run.TenantID, run.ID)
 	if err != nil {
@@ -85,13 +91,12 @@ func (o *Orchestrator) loadProgress(ctx context.Context, run store.Run) (*progre
 	}
 	questions := map[core.ApprovalID]*asked{}
 	for _, a := range approvals {
-		if a.Status != "canceled" { // the runtime withdrew it, so nobody refused
-			questions[a.ID] = &asked{approval: a}
-		}
+		questions[a.ID] = &asked{approval: a}
 	}
 	steps := map[core.StepID]*callProgress{}
 	inStage := map[string][]core.TaskID{}
 	settled := map[core.TaskID]bool{}
+	var bad error
 	for _, t := range tasks {
 		p.all[t.ID] = &taskProgress{Task: t}
 	}
@@ -105,24 +110,35 @@ func (o *Orchestrator) loadProgress(ctx context.Context, run store.Run) (*progre
 			t.spawned = ev.ID
 			var at struct{ Stage string }
 			if err := json.Unmarshal(ev.Payload, &at); err != nil {
-				return nil, fmt.Errorf("event %s: %w", ev.ID, err)
+				bad = cmp.Or(bad, fmt.Errorf("%w %s: %w", errUnreadable, ev.ID, err))
+				continue
 			}
 			inStage[at.Stage] = append(inStage[at.Stage], ev.TaskID)
 		case core.EvRunStateChanged:
-			var change struct{ Reason string }
+			var change struct {
+				Reason  string
+				Runtime *time.Duration
+			}
 			if err := json.Unmarshal(ev.Payload, &change); err != nil {
-				return nil, fmt.Errorf("event %s: %w", ev.ID, err)
+				bad = cmp.Or(bad, fmt.Errorf("%w %s: %w", errUnreadable, ev.ID, err))
+				continue
 			}
 			if change.Reason == runReopened {
 				p.reopen()
+				p.ranBefore = run.Usage.Runtime // of events stored without the runtime
+				if change.Runtime != nil {
+					p.ranBefore = *change.Runtime
+				}
 			}
 		case core.EvApprovalReq, core.EvApprovalRes:
 			if err := p.addApprovalEvent(questions, ev); err != nil {
-				return nil, fmt.Errorf("event %s: %w", ev.ID, err)
+				bad = cmp.Or(bad, fmt.Errorf("%w %s: %w", errUnreadable, ev.ID, err))
+				continue
 			}
 		case core.EvModelStarted, core.EvModelCompleted:
 			if err := t.addModelEvent(ev); err != nil {
-				return nil, fmt.Errorf("event %s: %w", ev.ID, err)
+				bad = cmp.Or(bad, fmt.Errorf("%w %s: %w", errUnreadable, ev.ID, err))
+				continue
 			}
 		case core.EvToolScheduled:
 			c := &callProgress{step: ev.StepID}
@@ -132,7 +148,8 @@ func (o *Orchestrator) loadProgress(ctx context.Context, run store.Run) (*progre
 		case core.EvToolStarted, core.EvToolCompleted:
 			if c := steps[ev.StepID]; c != nil {
 				if err := p.addToolEvent(c, ev); err != nil {
-					return nil, fmt.Errorf("event %s: %w", ev.ID, err)
+					bad = cmp.Or(bad, fmt.Errorf("%w %s: %w", errUnreadable, ev.ID, err))
+					continue
 				}
 			}
 		case core.EvSystem:
@@ -154,7 +171,8 @@ func (o *Orchestrator) loadProgress(ctx context.Context, run store.Run) (*progre
 			}
 			var h struct{ Outputs map[string]string }
 			if err := json.Unmarshal(ev.HiddenPayload, &h); err != nil {
-				return nil, fmt.Errorf("event %s: %w", ev.ID, err)
+				bad = cmp.Or(bad, fmt.Errorf("%w %s: %w", errUnreadable, ev.ID, err))
+				continue
 			}
 			p.stages[s.Stage] = append(p.stages[s.Stage], h.Outputs)
 			for _, id := range inStage[s.Stage] {
@@ -173,7 +191,7 @@ func (o *Orchestrator) loadProgress(ctx context.Context, run store.Run) (*progre
 			p.addTask(p.all[t.ID])
 		}
 	}
-	return p, nil
+	return p, bad
 }
 
 // reopen notes that a person resumed the run here: the tasks that failed get
@@ -225,7 +243,11 @@ func (p *progress) addApprovalEvent(questions map[core.ApprovalID]*asked, ev cor
 	case costGateName:
 		a.key = gateKey(costGateName, "")
 	}
-	p.approvals[a.key] = append(p.approvals[a.key], a)
+	if a.approval.Status == "canceled" {
+		p.withdrawn = append(p.withdrawn, a)
+	} else {
+		p.approvals[a.key] = append(p.approvals[a.key], a)
+	}
 	return nil
 }
 
@@ -265,14 +287,11 @@ func (p *progress) unrecorded() []*asked {
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	var out []*asked
+	out := slices.Clone(p.withdrawn)
 	for _, q := range p.approvals {
-		for _, a := range q {
-			if !a.recorded {
-				out = append(out, a)
-			}
-		}
+		out = append(out, q...)
 	}
+	out = slices.DeleteFunc(out, func(a *asked) bool { return a.recorded })
 	slices.SortFunc(out, func(a, b *asked) int { return cmp.Compare(a.approval.ID, b.approval.ID) })
 	return out
 }

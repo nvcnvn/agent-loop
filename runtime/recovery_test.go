@@ -160,8 +160,8 @@ func TestResumeParallelStageAndPendingApproval(t *testing.T) {
 		c.Push(model.MockResponse{Content: "C"})
 	}
 
-	// Both are recovered although only one slot exists and the queue holds none.
-	if n, err := orch.Recover(ctx); err != nil || n != 2 {
+	// The second waits until the first leaves the only slot, although the queue takes no new runs.
+	if n, err := orch.Recover(ctx); err != nil || n == 0 {
 		t.Fatalf("recovered %d err=%v", n, err)
 	}
 	for _, runID := range runIDs {

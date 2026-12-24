@@ -34,15 +34,15 @@ func (s *Store) insertRun(ctx context.Context, tx pgx.Tx, r store.Run) error {
 		INSERT INTO runs (run_id, tenant_id, session_id, parent_run_id, status,
 		                  limits, usage_totals, failure_reason, idempotency_key,
 		                  workflow, agents, input, output, queued_at, started_at, ended_at, started_by, updated_at,
-		                  owner, lease_until, lease_token)
+		                  owner, lease_until, lease_token, workflow_name)
 		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17, now(),
 		        $18, CASE WHEN $18::text IS NULL THEN NULL ELSE now() + make_interval(secs => $19) END,
-		        CASE WHEN $18::text IS NULL THEN 0 ELSE $20::bigint END)`,
+		        CASE WHEN $18::text IS NULL THEN 0 ELSE $20::bigint END, $21)`,
 		string(r.ID), string(r.TenantID), string(r.SessionID), nullableUUID(string(r.ParentRunID)),
 		string(cmp.Or(r.Status, core.RunQueued)), limits, usage, cleanText(r.FailureReason), nullable(r.IdempotencyKey),
 		nullableJSON(r.Workflow), nullableJSON(r.Agents), nullableJSON(s.Sealer.json("runs.input", r.Input)), nullableJSON(s.Sealer.json("runs.output", r.Output)),
 		orNow(r.QueuedAt), nullableTime(r.StartedAt), nullableTime(r.EndedAt), nullableUUID(string(r.StartedBy)),
-		nullable(r.Owner), time.Until(r.LeaseUntil).Seconds(), store.FirstToken,
+		nullable(r.Owner), time.Until(r.LeaseUntil).Seconds(), store.FirstToken, cleanText(r.WorkflowName()),
 	)
 	return mapErr(err)
 }
@@ -51,12 +51,29 @@ func (s *Store) insertRun(ctx context.Context, tx pgx.Tx, r store.Run) error {
 // The lock makes a new claim wait until the change is committed.
 func lockRun(ctx context.Context, tx pgx.Tx, c store.Change) error {
 	var token int64
-	if err := tx.QueryRow(ctx, `SELECT lease_token FROM runs WHERE run_id=$1 AND tenant_id=$2 FOR NO KEY UPDATE`,
-		string(c.RunID), string(c.TenantID)).Scan(&token); err != nil {
+	var canceling bool
+	if err := tx.QueryRow(ctx, `SELECT lease_token, cancel_requested FROM runs WHERE run_id=$1 AND tenant_id=$2 FOR NO KEY UPDATE`,
+		string(c.RunID), string(c.TenantID)).Scan(&token, &canceling); err != nil {
 		return mapErr(err)
 	}
 	if c.Token != 0 && c.Token != token {
 		return fmt.Errorf("run %s: %w", c.RunID, store.ErrClaimLost)
+	}
+	if open := c.Run.WhileOpen; len(open) > 0 {
+		if canceling {
+			return fmt.Errorf("run %s is to be canceled: %w", c.RunID, core.ErrConflict)
+		}
+		ids := make([]string, len(open))
+		for i, id := range open {
+			ids[i] = string(id)
+		}
+		var still int
+		if err := tx.QueryRow(ctx, `SELECT count(*) FROM approvals WHERE approval_id = ANY($1::uuid[]) AND status='requested'`, ids).Scan(&still); err != nil {
+			return mapErr(err)
+		}
+		if still != len(open) {
+			return fmt.Errorf("an approval run %s waits for is resolved: %w", c.RunID, core.ErrConflict)
+		}
 	}
 	return nil
 }
@@ -82,10 +99,11 @@ func (s *Store) updateRun(ctx context.Context, tx pgx.Tx, c store.Change) error 
 			owner=CASE WHEN $8 THEN NULL ELSE owner END,
 			lease_until=CASE WHEN $8 THEN NULL ELSE lease_until END,
 			lease_token=lease_token + CASE WHEN $8 THEN 1 ELSE 0 END,
+			wake_at=CASE WHEN $8 THEN $9::timestamptz ELSE wake_at END,
 			updated_at=now()
 		WHERE run_id=$1`,
 		string(c.RunID), string(u.Status), cleanText(u.Reason), u.Status.Terminal(),
-		nullableJSON(usage), nullableJSON(s.Sealer.json("runs.output", u.Output)), c.Advances(), u.Release)
+		nullableJSON(usage), nullableJSON(s.Sealer.json("runs.output", u.Output)), c.Advances(), u.Release, nullableTime(u.WakeAt))
 	return mapErr(err)
 }
 
@@ -98,51 +116,21 @@ func (s *Store) GetRun(ctx context.Context, tenant core.TenantID, id core.RunID)
 	return s.scanRun(row)
 }
 
-func (s *Store) ClaimRun(ctx context.Context, tenant core.TenantID, id core.RunID, owner string, lease time.Duration) (store.Claim, error) {
-	var c store.Claim
-	err := s.pool.QueryRow(ctx, `
-		UPDATE runs SET owner=$3, lease_until=now() + make_interval(secs => $4), lease_token=lease_token + 1
-		WHERE run_id=$1 AND tenant_id=$2 AND (owner IS NULL OR owner=$3 OR lease_until < now())
-		RETURNING lease_token, stalls`,
-		string(id), string(tenant), owner, lease.Seconds()).Scan(&c.Token, &c.Stalls)
-	if errors.Is(err, pgx.ErrNoRows) {
-		if _, err := s.GetRun(ctx, tenant, id); err != nil {
-			return store.Claim{}, err
-		}
-		return store.Claim{}, fmt.Errorf("run %s is held by another process: %w", id, core.ErrConflict)
-	}
-	return c, mapErr(err)
-}
-
-func (s *Store) RenewClaim(ctx context.Context, id core.RunID, token int64, lease time.Duration) (bool, error) {
-	var cancel bool
-	err := s.pool.QueryRow(ctx, `
-		UPDATE runs SET lease_until=now() + make_interval(secs => $3)
-		WHERE run_id=$1 AND lease_token=$2
-		RETURNING cancel_requested`, string(id), token, lease.Seconds()).Scan(&cancel)
-	if errors.Is(err, pgx.ErrNoRows) {
-		return false, fmt.Errorf("run %s: %w", id, store.ErrClaimLost)
-	}
-	return cancel, mapErr(err)
-}
-
 func (s *Store) RequestCancel(ctx context.Context, tenant core.TenantID, id core.RunID) error {
-	tag, err := s.pool.Exec(ctx, `UPDATE runs SET cancel_requested=true WHERE run_id=$1 AND tenant_id=$2`, string(id), string(tenant))
-	if err != nil {
-		return mapErr(err)
-	}
-	if tag.RowsAffected() == 0 {
-		return core.ErrNotFound
-	}
-	return nil
+	return mapErr(pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		tag, err := tx.Exec(ctx, `UPDATE runs SET cancel_requested=true WHERE run_id=$1 AND tenant_id=$2`, string(id), string(tenant))
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return core.ErrNotFound
+		}
+		return wakeRun(ctx, tx, string(id))
+	}))
 }
 
 func (s *Store) ListRuns(ctx context.Context, tenant core.TenantID, sessionID core.SessionID) ([]store.Run, error) {
 	return s.queryRuns(ctx, `WHERE tenant_id=$1 AND session_id=$2`, string(tenant), string(sessionID))
-}
-
-func (s *Store) ListUnfinishedRuns(ctx context.Context) ([]store.Run, error) {
-	return s.queryRuns(ctx, `WHERE status NOT IN ('succeeded', 'failed', 'canceled', 'timed_out')`)
 }
 
 func (s *Store) queryRuns(ctx context.Context, where string, args ...any) ([]store.Run, error) {

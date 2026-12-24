@@ -19,7 +19,7 @@ type MemStore struct {
 	members   map[core.SessionID]map[core.PrincipalID]Participant
 	agents    map[core.TenantID]map[string]AgentDefinition
 	runs      map[core.RunID]Run
-	claims    map[core.RunID]Claim
+	claims    map[core.RunID]memClaim
 	runByIdem map[string]core.RunID
 	tasks     map[core.TaskID]Task
 	messages  map[core.SessionID][]MessageProjection
@@ -32,6 +32,7 @@ type MemStore struct {
 	sessionSeq map[core.SessionID]int64
 	subsByRun  map[core.RunID]map[int]chan core.Event
 	nextSubID  int
+	watchers   map[chan struct{}]struct{}
 }
 
 type approvalEntry struct {
@@ -46,7 +47,7 @@ func NewMemStore() *MemStore {
 		members:    map[core.SessionID]map[core.PrincipalID]Participant{},
 		agents:     map[core.TenantID]map[string]AgentDefinition{},
 		runs:       map[core.RunID]Run{},
-		claims:     map[core.RunID]Claim{},
+		claims:     map[core.RunID]memClaim{},
 		runByIdem:  map[string]core.RunID{},
 		tasks:      map[core.TaskID]Task{},
 		messages:   map[core.SessionID][]MessageProjection{},
@@ -55,6 +56,7 @@ func NewMemStore() *MemStore {
 		runSeq:     map[core.RunID]int64{},
 		sessionSeq: map[core.SessionID]int64{},
 		subsByRun:  map[core.RunID]map[int]chan core.Event{},
+		watchers:   map[chan struct{}]struct{}{},
 	}
 }
 
@@ -222,6 +224,7 @@ func (m *MemStore) RequestCancel(_ context.Context, tenant core.TenantID, id cor
 	}
 	r.CancelRequested = true
 	m.runs[id] = r
+	m.wake(id)
 	return nil
 }
 
@@ -231,19 +234,6 @@ func (m *MemStore) ListRuns(_ context.Context, tenant core.TenantID, sessionID c
 	out := []Run{}
 	for _, r := range m.runs {
 		if r.TenantID == tenant && r.SessionID == sessionID {
-			out = append(out, r)
-		}
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].QueuedAt.Before(out[j].QueuedAt) })
-	return out, nil
-}
-
-func (m *MemStore) ListUnfinishedRuns(context.Context) ([]Run, error) {
-	m.mu.RLock()
-	defer m.mu.RUnlock()
-	out := []Run{}
-	for _, r := range m.runs {
-		if !r.Status.Terminal() {
 			out = append(out, r)
 		}
 	}
@@ -300,6 +290,7 @@ func (m *MemStore) ResolveApproval(_ context.Context, tenant core.TenantID, id c
 	e.approval.ResolvedBy = by
 	e.approval.ResolvedAt = time.Now().UTC()
 	close(e.done)
+	m.wake(e.approval.RunID)
 	return nil
 }
 

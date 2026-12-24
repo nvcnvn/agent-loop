@@ -215,7 +215,7 @@ func TestWithdrawnToolApprovalIsNoRefusal(t *testing.T) {
 					return callTools("email {}")
 				})},
 				runtime.Agent{Name: "flaky", Model: "m", Provider: laterUp{up: &up, release: release}})
-			o.Owner, o.Lease = owner, 15*time.Millisecond
+			o.Owner, o.Lease = owner, leaseOn(st)
 			o.Policy.ApprovalRequired = []string{"email"}
 			return o
 		}

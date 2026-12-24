@@ -15,6 +15,8 @@ type clock struct {
 	since    time.Time     // when busy last left zero
 	ran      time.Duration // up to since
 	timeouts map[*clockTimeout]struct{}
+	stops    int            // how often busy became zero
+	onStop   func(stop int) // called with stops each time busy becomes zero; may be nil
 }
 
 func (c *clock) enter() {
@@ -41,6 +43,17 @@ func (c *clock) leave() {
 	for t := range c.timeouts {
 		t.timer.Stop()
 	}
+	c.stops++
+	if c.onStop != nil {
+		go c.onStop(c.stops)
+	}
+}
+
+// stopped returns whether the clock stands still, and since which stop.
+func (c *clock) stopped() (int, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.stops, c.busy == 0
 }
 
 // waiting runs wait without counting its caller as busy.

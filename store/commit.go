@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"time"
 
 	"github.com/nvcnvn/agent-loop/core"
 )
@@ -17,7 +18,9 @@ const FirstToken int64 = 1
 // Claim is a process's hold on a run. Every claim of a run has a higher Token
 // than the one before it, so Commit can refuse the writes of an earlier one.
 type Claim struct {
-	Token int64
+	TenantID core.TenantID
+	RunID    core.RunID
+	Token    int64
 	// Stalls counts how often the run began running since it last got anywhere (see Change.Advances).
 	Stalls int
 }
@@ -30,8 +33,28 @@ type RunUpdate struct {
 	Reason string
 	Usage  *core.Usage
 	Output json.RawMessage
-	// Release ends the claim.
+	// Release ends the claim. No process claims the run again before WakeAt,
+	// unless one of its approvals is resolved or its cancellation is requested.
 	Release bool
+	WakeAt  time.Time
+	// WhileOpen makes the change fail with core.ErrConflict once one of these
+	// approvals is resolved or the cancellation of the run is requested.
+	WhileOpen []core.ApprovalID
+}
+
+// Never is a WakeAt that does not come.
+var Never = time.Date(9999, 1, 1, 0, 0, 0, 0, time.UTC)
+
+// Worker is a process that asks for a run to execute.
+type Worker struct {
+	Owner string
+	Lease time.Duration
+	// Executing are the runs the process has now. Others in its name are left
+	// from before it was restarted, and it may claim them at once.
+	Executing []core.RunID
+	// PerTenant and PerWorkflow cap how many runs of a tenant, and of a
+	// tenant's workflow name, all processes execute together; zero means no cap.
+	PerTenant, PerWorkflow int
 }
 
 // Change is everything one step of a run stores. IDs left empty are filled in.

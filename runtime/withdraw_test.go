@@ -224,32 +224,37 @@ func TestProcessWithoutItsClaimWithdrawsNothing(t *testing.T) {
 	if _, err := s.ClaimRun(ctx, core.DefaultTenant, run, "another process", time.Minute); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := o.Wait(ctx, core.DefaultTenant, run); !errors.Is(err, store.ErrClaimLost) {
-		t.Fatalf("the process stopped with %v", err)
-	}
+	parked(ctx, t, o)
 	if a, _ := s.GetApproval(ctx, core.DefaultTenant, id); a.Status != "requested" {
 		t.Fatalf("the process without a claim made the question %s", a.Status)
 	}
 }
 
-func TestCancelTellsThatAnUnheldRunsQuestionIsWithdrawn(t *testing.T) {
-	ctx, cancel := waitCtx()
-	defer cancel()
-	s, e := store.NewMemStore(), &effects{refunds: map[string]int{}}
-	o := asker(t, s, "o", e)
-	run := startRun(ctx, t, s, o, runtime.Workflow{Stages: []runtime.Stage{{Name: "s", Agents: []runtime.AgentStep{{Name: "a", Prompt: `do: ask_human {"question":"?"}`}}}}}, core.Limits{})
-	id := questions(ctx, t, s, run, 1)[0].ID
-	shutDown(ctx, o)
-	if err := o.Cancel(ctx, core.DefaultTenant, run, core.DefaultPrincipal, "enough"); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := asker(t, s, "o2", e).Recover(ctx); err != nil {
-		t.Fatal(err)
-	}
-	events, _ := s.ListRunEvents(ctx, core.DefaultTenant, run, 0, 0)
-	if !slices.ContainsFunc(events, func(ev core.Event) bool {
-		return ev.Type == core.EvApprovalRes && strings.Contains(string(ev.Payload), string(id)) && strings.Contains(string(ev.Payload), `"canceled"`)
-	}) {
-		t.Fatalf("no event says that approval %s is canceled", id)
+func TestEveryWithdrawalOfAnEndedRunIsTold(t *testing.T) {
+	for name, closed := range map[string]bool{"open": false, "closed by a process that then died": true} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := waitCtx()
+			defer cancel()
+			s := store.NewMemStore()
+			o := asker(t, s, "o", &effects{refunds: map[string]int{}})
+			run := startRun(ctx, t, s, o, does(`do: ask_human {"question":"?"}`), core.Limits{})
+			id := questions(ctx, t, s, run, 1)[0].ID
+			shutDown(ctx, o)
+			if closed {
+				if err := s.ResolveApproval(ctx, core.DefaultTenant, id, "canceled", "", nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := o.Cancel(ctx, core.DefaultTenant, run, core.DefaultPrincipal, "enough"); err != nil {
+				t.Fatal(err)
+			}
+			events, _ := s.ListRunEvents(ctx, core.DefaultTenant, run, 0, 0)
+			told := slices.DeleteFunc(events, func(ev core.Event) bool {
+				return ev.Type != core.EvApprovalRes || !strings.Contains(string(ev.Payload), string(id)) || !strings.Contains(string(ev.Payload), `"canceled"`)
+			})
+			if r, _ := s.GetRun(ctx, core.DefaultTenant, run); len(told) != 1 || r.Status != core.RunCanceled {
+				t.Fatalf("%d events say that the approval of the %s run is canceled", len(told), r.Status)
+			}
+		})
 	}
 }

@@ -81,6 +81,13 @@ type Run struct {
 	CancelRequested bool `json:"cancel_requested"`
 }
 
+// WorkflowName returns the name of the run's workflow, which policy.ConcurrencyLimits.PerWorkflow counts by.
+func (r Run) WorkflowName() string {
+	var wf struct{ Name string }
+	_ = json.Unmarshal(r.Workflow, &wf)
+	return wf.Name
+}
+
 // Task is the stored shape of a task.
 type Task struct {
 	ID           core.TaskID
@@ -192,10 +199,17 @@ type RunStore interface {
 	CreateRun(ctx context.Context, r Run) (core.RunID, error)
 	GetRun(ctx context.Context, tenant core.TenantID, id core.RunID) (Run, error)
 	ListRuns(ctx context.Context, tenant core.TenantID, sessionID core.SessionID) ([]Run, error)
-	// ListUnfinishedRuns returns every tenant's runs that are not in a terminal status; runs it cannot read are left out and reported in the error.
-	ListUnfinishedRuns(ctx context.Context) ([]Run, error)
+	// NextRun claims the run that w executes next: one that is unfinished, not
+	// paused, and neither held by a live process nor waiting to be woken. Tenants
+	// with fewer runs executing go first, then runs queued earlier. It returns
+	// core.ErrNotFound when there is none.
+	NextRun(ctx context.Context, w Worker) (Claim, error)
+	// WaitingRuns counts the queued runs that no process holds.
+	WaitingRuns(ctx context.Context) (int, error)
+	// WatchRuns signals when a run may have become claimable, until stop is called.
+	WatchRuns() (wake <-chan struct{}, stop func())
 	// ClaimRun makes owner the run's executor for lease, measured by the
-	// store's clock, unless another owner's lease has not passed (core.ErrConflict).
+	// store's clock, unless a process holds it (core.ErrConflict).
 	ClaimRun(ctx context.Context, tenant core.TenantID, id core.RunID, owner string, lease time.Duration) (Claim, error)
 	// RenewClaim extends the claim by lease and reports whether the run's
 	// cancellation was requested, or ErrClaimLost once it was claimed again or released.

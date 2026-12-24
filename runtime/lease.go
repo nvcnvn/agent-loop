@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/nvcnvn/agent-loop/core"
@@ -65,16 +66,44 @@ func (st *runState) interrupted(ctx context.Context) bool {
 	if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(st.ctx.Err(), context.DeadlineExceeded) {
 		return false
 	}
-	cause := context.Cause(st.ctx)
-	return errors.Is(cause, errShutdown) || errors.Is(cause, store.ErrClaimLost) || errors.Is(cause, errStore)
+	return stopsHere(st.ctx)
 }
 
-// giveUp releases a run this process claimed and does not execute after all.
-func (o *Orchestrator) giveUp(ctx context.Context, tenant core.TenantID, runID core.RunID, token int64) {
-	_, err := o.Store.Commit(context.WithoutCancel(ctx), store.Change{TenantID: tenant, RunID: runID, Token: token, Run: store.RunUpdate{Release: true}})
-	if !errors.Is(err, store.ErrClaimLost) {
-		o.logErr(ctx, "release run", err, "run_id", runID)
+// stopsHere reports whether ctx was ended to stop executing its run in this process.
+func stopsHere(ctx context.Context) bool {
+	cause := context.Cause(ctx)
+	return errors.Is(cause, errShutdown) || errors.Is(cause, errParked) || errors.Is(cause, store.ErrClaimLost) || errors.Is(cause, errStore)
+}
+
+// writeTimeout bounds what a claim waits for: when the store takes longer than a Lease, another process may have the run.
+func (o *Orchestrator) writeTimeout(ctx context.Context) (context.Context, context.CancelFunc) {
+	return context.WithTimeout(ctx, max(o.Lease, time.Second))
+}
+
+// giveUp releases a run this process claimed and cannot execute. Unless that
+// is for a shutdown, no process tries again until a Lease passed.
+func (o *Orchestrator) giveUp(ctx context.Context, claim store.Claim) {
+	update := store.RunUpdate{Release: true}
+	if !errors.Is(context.Cause(ctx), errShutdown) {
+		update.WakeAt = time.Now().Add(o.Lease)
+		time.AfterFunc(o.Lease, func() { o.claimMore() })
 	}
+	ctx, cancel := o.writeTimeout(context.WithoutCancel(ctx))
+	defer cancel()
+	_, err := o.Store.Commit(ctx, store.Change{TenantID: claim.TenantID, RunID: claim.RunID, Token: claim.Token, Run: update})
+	if !errors.Is(err, store.ErrClaimLost) {
+		o.logErr(ctx, "release run", err, "run_id", claim.RunID)
+	}
+}
+
+var orchestrators atomic.Int64
+
+func defaultOwner() string {
+	owner := fmt.Sprintf("%s/%d", hostname(), os.Getpid())
+	if n := orchestrators.Add(1); n > 1 {
+		owner = fmt.Sprintf("%s/%d", owner, n)
+	}
+	return owner
 }
 
 func hostname() string {

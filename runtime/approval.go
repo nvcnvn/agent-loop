@@ -108,7 +108,7 @@ func (o *Orchestrator) ask(ctx context.Context, questions ...question) ([]*asked
 	}
 	st.asking.Lock()
 	defer st.asking.Unlock()
-	if len(open) > 0 && st.open == 0 {
+	if len(open) > 0 && len(st.open) == 0 {
 		reason := open[0].reason
 		change.Run = store.RunUpdate{Status: core.RunAwaitingApproval, Reason: reason}
 		change.Events = append([]core.Event{stateEvent(questions[0].at.ofRun(), core.RunAwaitingApproval, reason)}, change.Events...)
@@ -118,8 +118,8 @@ func (o *Orchestrator) ask(ctx context.Context, questions ...question) ([]*asked
 			return nil, err
 		}
 	}
-	st.open += len(open)
 	for _, a := range open {
+		st.open[a.approval.ID] = a.approval.ExpiresAt
 		go o.watch(ctx, st, a)
 	}
 	return out, nil
@@ -145,12 +145,12 @@ func (o *Orchestrator) watch(ctx context.Context, st *runState, a *asked) {
 	}
 	st.asking.Lock()
 	defer st.asking.Unlock()
-	st.open--
+	delete(st.open, a.approval.ID)
 	change := store.Change{RunID: a.at.run}
 	if a.err == nil {
 		change.Events = a.resolved()
 	}
-	if st.open == 0 && st.ctx.Err() == nil {
+	if len(st.open) == 0 && st.ctx.Err() == nil {
 		change.Run.Status = core.RunRunning
 		change.Events = append(change.Events, stateEvent(a.at.ofRun(), core.RunRunning, ""))
 	}

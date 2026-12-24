@@ -9,14 +9,13 @@
 package runtime
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
-	"os"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"go.opentelemetry.io/otel"
@@ -50,6 +49,7 @@ type StartRunInput struct {
 	parent  core.RunID
 	agents  map[string]Agent // the agents the run's tenant may use
 	prior   *progress        // what earlier executions of the run stored; nil for a new run
+	ran     time.Duration    // of MaxRuntime, by earlier executions
 	plan    *plan
 }
 
@@ -95,13 +95,12 @@ type Orchestrator struct {
 	Metrics *observe.Metrics
 	// ApprovalTimeout is how long a tool approval stays open; zero or less means it never expires.
 	ApprovalTimeout time.Duration
-	// MaxActiveRuns caps how many runs execute at once (zero means no cap); read at the first StartRun.
+	// MaxActiveRuns caps how many runs this process executes at once; zero means no cap.
 	MaxActiveRuns int
-	// MaxQueuedRuns caps how many runs wait for a slot; read at the first StartRun.
+	// MaxQueuedRuns caps how many runs wait in the queue all processes share before StartRun refuses more.
 	MaxQueuedRuns int
-	// Concurrency bounds runs per tenant and workflow, model calls per agent, and executions per
-	// tool; set it before the first StartRun. A run waiting for its tenant or workflow slot counts
-	// toward MaxQueuedRuns.
+	// Concurrency bounds runs per tenant and workflow over all processes, and model calls per agent
+	// and executions per tool in this one; set it before the first StartRun.
 	Concurrency policy.ConcurrencyLimits
 	// MaxHistoryMessages caps how many earlier session messages an agent sees; zero means all.
 	MaxHistoryMessages int
@@ -116,7 +115,10 @@ type Orchestrator struct {
 	Redactor *observe.Redactor
 	// Retention is how long idle sessions and memories are kept; Purge applies it.
 	Retention Retention
-	// Owner names this process in the run leases that keep each run to one process sharing the store; default host/pid.
+	// ParkAfter is how long a run only waits for people before this process gives up its slot and
+	// lease; it goes back in the queue once someone answers. Zero keeps waiting runs here.
+	ParkAfter time.Duration
+	// Owner names this orchestrator in the run leases that keep each run to one of those sharing the store. No two running ones may have the same; default host/pid, with a number after the first in a process.
 	Owner string
 	// Lease is how long a run stays this process's without a renewal, renewed every third of it; it must be positive.
 	Lease time.Duration
@@ -129,19 +131,16 @@ type Orchestrator struct {
 	// ToolRetry retries a call of an idempotent tool that failed with tool.ErrTransient or timed out.
 	ToolRetry RetryPolicy
 
-	mu        sync.Mutex
-	runs      map[core.RunID]*runState
-	inflight  int            // admitted runs, from admit until queueAndExecute returns
-	admitted  sync.WaitGroup // counts the same runs, for Shutdown
-	closing   bool
-	base      context.Context // parent of every run context; Shutdown cancels it
-	stopRuns  context.CancelCauseFunc
-	capacity  int // MaxActiveRuns+MaxQueuedRuns when slots was made
-	slots     chan struct{}
-	queued    atomic.Int64
-	executing atomic.Int64
-	sems      policy.Semaphores
-	deltas    deltaHub
+	mu       sync.Mutex
+	runs     map[core.RunID]*runState
+	inflight int            // slots taken
+	admitted sync.WaitGroup // counts the same, for Shutdown
+	serving  int            // Serve calls going on
+	closing  bool
+	base     context.Context // parent of every run context; Shutdown cancels it
+	stopRuns context.CancelCauseFunc
+	sems     policy.Semaphores
+	deltas   deltaHub
 	// replayTools answers built-in questions during re-execution.
 	replayTools tool.Executor
 	// skipApprovals runs tool calls and passes the cost threshold without
@@ -160,7 +159,7 @@ type runState struct {
 	prior *progress // what earlier executions stored; nil for a new run
 
 	asking sync.Mutex
-	open   int // approvals the run waits for
+	open   map[core.ApprovalID]time.Time // approvals the run waits for, and when they expire
 
 	activity    sync.Mutex
 	lastAt      time.Time
@@ -204,8 +203,9 @@ func NewOrchestrator(s store.Store, reg *tool.Registry, agents []Agent) *Orchest
 		Log:                slog.Default(),
 		ApprovalTimeout:    15 * time.Minute,
 		IdleWarnAfter:      2 * time.Minute,
-		Owner:              fmt.Sprintf("%s/%d", hostname(), os.Getpid()),
+		Owner:              defaultOwner(),
 		Lease:              30 * time.Second,
+		ParkAfter:          time.Second,
 		MaxArtifactBytes:   10 << 20,
 		ToolRetry:          RetryPolicy{MaxAttempts: 3, Backoff: 200 * time.Millisecond},
 		MaxHistoryMessages: 50,
@@ -226,12 +226,12 @@ func NewOrchestrator(s store.Store, reg *tool.Registry, agents []Agent) *Orchest
 	}
 	o.base, o.stopRuns = context.WithCancelCause(context.Background())
 	o.Metrics.Gauge("agentloop_runs_queued", func() float64 { return float64(o.QueuedRuns()) })
-	o.Metrics.Gauge("agentloop_runs_executing", func() float64 { return float64(o.executing.Load()) })
+	o.Metrics.Gauge("agentloop_runs_executing", func() float64 { return float64(o.ActiveRuns()) })
 	return o
 }
 
-// StartRun creates a run record and begins executing the workflow in a
-// background goroutine. It returns immediately.
+// StartRun puts a run in the queue, which this process executes in the
+// background if it has room, and returns its ID.
 func (o *Orchestrator) StartRun(ctx context.Context, in StartRunInput) (core.RunID, error) {
 	existing, err := o.prepareRun(ctx, &in)
 	if err != nil || existing != "" {
@@ -315,18 +315,8 @@ func (o *Orchestrator) startedBefore(ctx context.Context, in StartRunInput) (cor
 	return existing.ID, nil
 }
 
-// createRun stores a prepared run and starts it.
+// createRun stores a prepared run in the queue.
 func (o *Orchestrator) createRun(ctx context.Context, in StartRunInput) (core.RunID, error) {
-	if err := o.admit(false); err != nil {
-		return "", err
-	}
-	started := false
-	defer func() {
-		if !started {
-			o.release()
-		}
-	}()
-
 	workflow, _ := json.Marshal(in.Workflow)
 	input, _ := json.Marshal(in.Input)
 	run := store.Run{
@@ -341,111 +331,137 @@ func (o *Orchestrator) createRun(ctx context.Context, in StartRunInput) (core.Ru
 		Workflow:       workflow,
 		Agents:         agentsToStore(in),
 		Input:          input,
-		Owner:          o.Owner,
-		LeaseUntil:     time.Now().Add(o.Lease),
 	}
 	queued := stateEvent(in.scope(run.ID, ""), core.RunQueued, "started")
-	queued.ActorID = in.PrincipalID
-	change := store.Change{RunID: run.ID, Create: &run, Events: []core.Event{queued}}
+	queued.ActorID, queued.ID = in.PrincipalID, core.EventID(core.NewID())
+	completeEvent(&queued)
+	change := store.Change{TenantID: in.TenantID, RunID: run.ID, Create: &run, Events: []core.Event{queued}}
 	for name, img := range in.Images {
 		change.Artifacts = append(change.Artifacts, store.Artifact{
 			TenantID: in.TenantID, SessionID: in.SessionID, RunID: run.ID,
 			Kind: inputImageKind, Name: name, MimeType: img.MimeType, Content: img.Data,
 		})
 	}
-	runCtx, st, err := o.claim(run.ID, in.TenantID)
+	if o.replayTools != nil {
+		return run.ID, o.executeHere(ctx, change, in)
+	}
+	err := o.enqueue(ctx, change)
+	if errors.Is(err, core.ErrConflict) {
+		// Another start with the same idempotency key came first.
+		if existing, ferr := o.startedBefore(ctx, in); existing != "" || ferr != nil {
+			return existing, ferr
+		}
+	}
 	if err != nil {
 		return "", err
 	}
-	st.token = store.FirstToken
-	o.Budget.Init(run.ID, in.Limits)
-	st.link(change.Events)
-	completeEvent(&change.Events[0])
-	change.TenantID = in.TenantID
-	if _, err := o.Store.Commit(ctx, change); err != nil {
-		o.unclaim(run.ID, st)
-		o.Budget.Forget(run.ID)
-		// Another start with the same idempotency key may have come first.
-		if existing, ferr := o.startedBefore(ctx, in); errors.Is(err, core.ErrConflict) && (existing != "" || ferr != nil) {
-			return existing, ferr
-		}
-		return "", err
-	}
-	started = true
-	go o.queueAndExecute(runCtx, run.ID, in, st)
 	return run.ID, nil
 }
 
-// claim registers the run as executing in this process, or returns
-// core.ErrConflict if it already is.
-func (o *Orchestrator) claim(runID core.RunID, tenant core.TenantID) (context.Context, *runState, error) {
+// executeHere stores a re-execution as held by this process, which alone has the recorded results, and executes it.
+func (o *Orchestrator) executeHere(ctx context.Context, change store.Change, in StartRunInput) error {
+	change.Create.Owner, change.Create.LeaseUntil = o.Owner, time.Now().Add(o.Lease)
+	if _, err := o.Store.Commit(ctx, change); err != nil {
+		return err
+	}
+	runCtx, st := o.register(store.Claim{TenantID: in.TenantID, RunID: change.RunID, Token: store.FirstToken})
+	o.Budget.Init(change.RunID, in.Limits)
+	go func() {
+		defer close(st.done)
+		o.execute(runCtx, change.RunID, in, st, o.keepLease(change.RunID, st))
+	}()
+	return nil
+}
+
+// register adds the state of a run this process claimed.
+func (o *Orchestrator) register(claim store.Claim) (context.Context, *runState) {
 	parent := o.base
 	if parent == nil {
 		parent = context.Background()
 	}
 	runCtx, cancel := context.WithCancelCause(parent)
 	st := &runState{
-		lastAt: time.Now(), tenant: tenant, cancel: cancel, done: make(chan struct{}), outputs: map[string]string{},
+		token: claim.Token, tenant: claim.TenantID, open: map[core.ApprovalID]time.Time{},
+		lastAt: time.Now(), cancel: cancel, done: make(chan struct{}), outputs: map[string]string{},
 		taskSpawned: map[core.TaskID]core.EventID{}, lastInStep: map[core.StepID]core.EventID{}, taskActor: map[core.TaskID]core.PrincipalID{},
 	}
+	st.clock.onStop = func(stop int) { o.clockStopped(claim.RunID, st, stop) }
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	if _, running := o.runs[runID]; running {
-		cancel(nil)
-		return nil, nil, fmt.Errorf("run %s is already executing: %w", runID, core.ErrConflict)
-	}
-	o.runs[runID] = st
-	return runCtx, st, nil
+	o.runs[claim.RunID] = st
+	return runCtx, st
 }
 
-// unclaim undoes a claim whose run never started.
-func (o *Orchestrator) unclaim(runID core.RunID, st *runState) {
-	st.cancel(nil)
+func (o *Orchestrator) unregister(runID core.RunID) {
 	o.mu.Lock()
+	defer o.mu.Unlock()
 	delete(o.runs, runID)
-	o.mu.Unlock()
-	close(st.done)
 }
 
-// Wait blocks until the tenant's run reaches a terminal state. A run this
-// orchestrator is not executing is answered from the store.
+// Wait blocks until the tenant's run ends or is paused, in whatever process.
+// It returns early, with why, when this process stopped executing the run
+// because of a shutdown or a failed write.
 func (o *Orchestrator) Wait(ctx context.Context, tenant core.TenantID, runID core.RunID) (Result, error) {
-	o.mu.Lock()
-	st := o.runs[runID]
-	o.mu.Unlock()
-	if st == nil || st.tenant != tenant {
-		return o.storedResult(ctx, tenant, runID)
-	}
-	select {
-	case <-ctx.Done():
-		return Result{}, ctx.Err()
-	case <-st.done:
-		if st.result == nil {
-			res, err := o.storedResult(ctx, tenant, runID)
-			if st.stopped != nil && errors.Is(err, core.ErrNotFound) {
-				err = fmt.Errorf("%w; it stopped here: %w", err, st.stopped)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var changed <-chan core.Event
+	for {
+		o.mu.Lock()
+		st, closing := o.runs[runID], o.closing
+		o.mu.Unlock()
+		if st != nil && st.tenant == tenant {
+			select {
+			case <-ctx.Done():
+				return Result{}, ctx.Err()
+			case <-st.done:
 			}
+			if st.result != nil {
+				return *st.result, runError(st.result.Status, st.result.FailureReason)
+			}
+			if errors.Is(st.stopped, errShutdown) || errors.Is(st.stopped, errStore) && !errors.Is(st.stopped, store.ErrClaimLost) {
+				return Result{RunID: runID}, fmt.Errorf("run %s stopped here before its end: %w", runID, st.stopped)
+			}
+		}
+		if changed == nil { // before reading the run, so no change is missed
+			var stop func()
+			changed, stop = o.Store.Subscribe(ctx, runID, 0)
+			defer stop()
+		}
+		res, ended, err := o.storedResult(ctx, tenant, runID)
+		if ended || err != nil {
 			return res, err
 		}
-		return *st.result, runError(st.result.Status, st.result.FailureReason)
+		if closing {
+			return Result{RunID: runID}, fmt.Errorf("run %s goes on in another process: %w", runID, errShutdown)
+		}
+		for ev := (core.Event{}); ev.Type != core.EvRunStateChanged && o.base.Err() == nil; {
+			var ok bool
+			select {
+			case <-ctx.Done():
+				return Result{}, ctx.Err()
+			case <-o.base.Done():
+			case ev, ok = <-changed:
+				if !ok {
+					return Result{}, cmp.Or(ctx.Err(), errStore)
+				}
+			}
+		}
 	}
 }
 
-func (o *Orchestrator) storedResult(ctx context.Context, tenant core.TenantID, runID core.RunID) (Result, error) {
+// storedResult reads the run's result from the store, and whether it ended or was paused.
+func (o *Orchestrator) storedResult(ctx context.Context, tenant core.TenantID, runID core.RunID) (Result, bool, error) {
 	run, err := o.Store.GetRun(ctx, tenant, runID)
-	if err != nil {
-		return Result{}, err
-	}
-	if !run.Status.Terminal() && run.Status != core.RunPaused {
-		return Result{}, fmt.Errorf("run %s is %s but not executing here: %w", runID, run.Status, core.ErrNotFound)
+	if err != nil || !run.Status.Terminal() && run.Status != core.RunPaused {
+		return Result{}, false, err
 	}
 	res := Result{RunID: runID, Status: run.Status, Usage: run.Usage, FailureReason: run.FailureReason}
 	if len(run.Output) > 0 {
 		if err := json.Unmarshal(run.Output, &res.Outputs); err != nil {
-			return Result{}, fmt.Errorf("run %s output: %w", runID, err)
+			return Result{}, true, fmt.Errorf("run %s output: %w", runID, err)
 		}
 	}
-	return res, runError(run.Status, run.FailureReason)
+	return res, true, runError(run.Status, run.FailureReason)
 }
 
 func runError(status core.RunStatus, reason string) error {
@@ -461,34 +477,17 @@ func runError(status core.RunStatus, reason string) error {
 	}
 }
 
-// ActiveRuns returns how many runs this orchestrator is executing or has queued.
+// ActiveRuns returns how many runs this orchestrator is executing.
 func (o *Orchestrator) ActiveRuns() int {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	return len(o.runs)
 }
 
-// Cancel signals the tenant's run to stop, recording who asked and why in an
-// audit event. It returns immediately; Wait observes the terminal status. A
-// run that already ended gives core.ErrConflict.
+// Cancel ends the tenant's run, recording who asked and why in an audit
+// event. The process executing the run stops it soon after; Wait observes its
+// end. A run that already ended gives core.ErrConflict.
 func (o *Orchestrator) Cancel(ctx context.Context, tenant core.TenantID, runID core.RunID, by core.PrincipalID, reason string) error {
-	o.mu.Lock()
-	st, ok := o.runs[runID]
-	o.mu.Unlock()
-	if ok && st.tenant == tenant {
-		run, err := o.Store.GetRun(ctx, tenant, runID)
-		if err != nil {
-			return err
-		}
-		if run.Status.Terminal() {
-			return fmt.Errorf("run %s already %s: %w", runID, run.Status, core.ErrConflict)
-		}
-		if err := o.auditCancel(ctx, run, by, reason); err != nil {
-			return err
-		}
-		st.cancel(nil)
-		return o.Store.RequestCancel(ctx, tenant, runID)
-	}
 	run, err := o.Store.GetRun(ctx, tenant, runID)
 	if err != nil {
 		return err
@@ -496,22 +495,16 @@ func (o *Orchestrator) Cancel(ctx context.Context, tenant core.TenantID, runID c
 	if run.Status.Terminal() {
 		return fmt.Errorf("run %s already %s: %w", runID, run.Status, core.ErrConflict)
 	}
-	if run.Status == core.RunPaused {
-		if err := o.cancelPaused(ctx, tenant, runID, by, reason); !errors.Is(err, core.ErrConflict) {
-			return err
-		}
-	}
-	if err := o.auditCancel(ctx, run, by, reason); err != nil {
+	if held, err := o.cancelUnheld(ctx, run, by, reason); !held {
 		return err
 	}
-	// Another process executes the run, or will once it recovers it, and cancels it then.
+	if _, err := o.Store.Append(ctx, []core.Event{cancelRequested(run, by, reason)}); err != nil {
+		return err
+	}
+	if st := o.state(runID); st != nil && st.tenant == tenant {
+		st.cancel(nil)
+	}
 	return o.Store.RequestCancel(ctx, tenant, runID)
-}
-
-// auditCancel records who asked to cancel a run and why.
-func (o *Orchestrator) auditCancel(ctx context.Context, run store.Run, by core.PrincipalID, reason string) error {
-	_, err := o.Store.Append(ctx, []core.Event{cancelRequested(run, by, reason)})
-	return err
 }
 
 func cancelRequested(run store.Run, by core.PrincipalID, reason string) core.Event {
@@ -522,49 +515,33 @@ func cancelRequested(run store.Run, by core.PrincipalID, reason string) core.Eve
 	return ev
 }
 
-// cancelPaused cancels a paused run, holding its claim so it cannot be resumed meanwhile.
-func (o *Orchestrator) cancelPaused(ctx context.Context, tenant core.TenantID, runID core.RunID, by core.PrincipalID, reason string) error {
-	_, st, err := o.claim(runID, tenant)
+// cancelUnheld cancels a run that no process executes, or returns core.ErrConflict when one does.
+func (o *Orchestrator) cancelUnheld(ctx context.Context, run store.Run, by core.PrincipalID, reason string) (held bool, err error) {
+	claim, err := o.Store.ClaimRun(ctx, run.TenantID, run.ID, o.Owner+"/cancel", o.Lease)
 	if err != nil {
-		return err
+		return errors.Is(err, core.ErrConflict), err
 	}
-	defer o.unclaim(runID, st)
-	claim, err := o.Store.ClaimRun(ctx, tenant, runID, o.Owner, o.Lease)
+	prior, err := o.loadProgress(ctx, run)
+	if err == nil || errors.Is(err, errUnreadable) {
+		run, err = o.Store.GetRun(ctx, run.TenantID, run.ID)
+	}
+	if err == nil && run.Status.Terminal() {
+		err = fmt.Errorf("run %s already %s: %w", run.ID, run.Status, core.ErrConflict)
+	}
+	if err == nil {
+		err = o.endUnexecuted(ctx, run, claim, prior, core.RunCanceled, "canceled while "+string(run.Status), cancelRequested(run, by, reason))
+	}
 	if err != nil {
-		return err
+		o.giveUp(ctx, claim)
 	}
-	ended := false
-	defer func() {
-		if !ended {
-			o.giveUp(ctx, tenant, runID, claim.Token)
-		}
-	}()
-	run, err := o.Store.GetRun(ctx, tenant, runID)
-	if err != nil {
-		return err
-	}
-	if run.Status != core.RunPaused {
-		return fmt.Errorf("run %s is %s, no longer paused: %w", runID, run.Status, core.ErrConflict)
-	}
-	const why = "canceled while paused"
-	canceled := scope{tenant: tenant, session: run.SessionID, run: runID}.event(core.EvRunStateChanged, core.VisibilityPublic,
-		map[string]any{"status": core.RunCanceled, "failure_reason": why})
-	canceled.ActorID = by
-	completeEvent(&canceled)
-	_, err = o.Store.Commit(ctx, store.Change{
-		TenantID: tenant, RunID: runID, Token: claim.Token,
-		Run:    store.RunUpdate{Status: core.RunCanceled, Reason: why, Release: true},
-		Events: []core.Event{cancelRequested(run, by, reason), canceled},
-	})
-	ended = err == nil
-	return err
+	return false, err
 }
 
 // execute is the main run loop.
 func (o *Orchestrator) execute(ctx context.Context, runID core.RunID, in StartRunInput, st *runState, stopLease func()) {
 	st.clock.enter()
 	defer st.clock.leave()
-	ctx, stopTimer := st.clock.withTimeout(ctx, in.Limits.MaxRuntime)
+	ctx, stopTimer := st.clock.withTimeout(ctx, in.Limits.MaxRuntime-in.ran)
 	defer stopTimer()
 	st.ctx = ctx
 
@@ -594,7 +571,7 @@ func (o *Orchestrator) execute(ctx context.Context, runID core.RunID, in StartRu
 	runnable := false
 	if ctx.Err() != nil {
 		finalStatus = core.RunCanceled
-		failureReason = "canceled while queued"
+		failureReason = "canceled"
 	} else {
 		_ = o.commit(ctx, store.Change{RunID: runID, Run: store.RunUpdate{Status: core.RunRunning},
 			Events: []core.Event{stateEvent(in.scope(runID, ""), core.RunRunning, "")}})
@@ -674,16 +651,22 @@ func (o *Orchestrator) execute(ctx context.Context, runID core.RunID, in StartRu
 		})
 	} else {
 		final = context.Cause(ctx)
-		// Not released after a failed write: the lease then runs out first, and this start counts toward maxStalls.
-		if errors.Is(final, errShutdown) {
+		switch {
+		case errors.Is(final, errShutdown):
 			_ = o.commit(ctx, store.Change{RunID: runID, Run: store.RunUpdate{Usage: &usage, Release: true}})
+		case errors.Is(final, errStore):
+			o.giveUp(ctx, store.Claim{TenantID: in.TenantID, RunID: runID, Token: st.token})
 		}
 	}
 	if final != nil {
 		finalStatus, failureReason = core.RunRunning, ""
 		st.stopped = final
 		done()
-		log.WarnContext(ctx, "run stopped before its end; another execution continues it", "cause", final)
+		level := slog.LevelWarn
+		if errors.Is(final, errShutdown) || errors.Is(final, errParked) {
+			level = slog.LevelInfo
+		}
+		log.Log(ctx, level, "run stopped here; another execution continues it", "cause", final)
 		return
 	}
 	done()

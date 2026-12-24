@@ -15,7 +15,7 @@ import (
 	"github.com/nvcnvn/agent-loop/runtime"
 )
 
-// Acceptance: §Observability and Operations #7 – a run survives the network to its model dropping a
+// Acceptance: §Observability and Operations #8 – a run survives the network to its model dropping a
 // connection before replying and cutting a reply off midway.
 func TestModelNetworkLossIsRetried(t *testing.T) {
 	const reply = "data: {\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"all good\"}}]}\n\n" +

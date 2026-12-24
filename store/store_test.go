@@ -202,6 +202,10 @@ func TestMemStoreLeases(t *testing.T) {
 	storetest.Leases(t, store.NewMemStore())
 }
 
+func TestMemStoreQueue(t *testing.T) {
+	storetest.Queue(t, func() store.Store { return store.NewMemStore() })
+}
+
 func TestMemStoreCommits(t *testing.T) {
 	storetest.Commits(t, store.NewMemStore())
 }

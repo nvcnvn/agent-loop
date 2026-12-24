@@ -89,10 +89,7 @@ func TestResumeKeepsCountingToolCalls(t *testing.T) {
 	})
 	run := startAndDie(ctx, t, s, 8, reply, e, oneStage("a"))
 	// A sibling's write may have stored a reservation of calls that were never scheduled.
-	claim, err := s.ClaimRun(ctx, core.DefaultTenant, run, "first", time.Nanosecond)
-	if err != nil {
-		t.Fatal(err)
-	}
+	claim := claimOnceFree(ctx, t, s, run, time.Nanosecond)
 	if _, err := s.Commit(ctx, store.Change{TenantID: core.DefaultTenant, RunID: run, Token: claim.Token, Run: store.RunUpdate{Usage: &core.Usage{ToolCalls: 40}}}); err != nil {
 		t.Fatal(err)
 	}
@@ -156,27 +153,33 @@ func TestResumeRunsAgainTheCallThatFailedTheRun(t *testing.T) {
 }
 
 func TestLostRunStopsAtOnce(t *testing.T) {
-	for name, lose := range map[string]func(context.Context, *dyingStore, core.RunID){
-		"failed write": func(_ context.Context, d *dyingStore, _ core.RunID) {
+	for name, lose := range map[string]func(context.Context, *testing.T, *dyingStore, core.RunID){
+		"failed write": func(_ context.Context, _ *testing.T, d *dyingStore, _ core.RunID) {
 			d.mu.Lock()
 			defer d.mu.Unlock()
 			d.left = 0
 		},
-		"claimed again": func(ctx context.Context, d *dyingStore, run core.RunID) {
-			d.mu.Lock()
-			defer d.mu.Unlock()
-			_, _ = d.ClaimRun(ctx, core.DefaultTenant, run, "first", time.Minute)
+		"claimed again": func(ctx context.Context, t *testing.T, d *dyingStore, run core.RunID) {
+			stall := func(on bool) {
+				d.mu.Lock()
+				defer d.mu.Unlock()
+				d.stall = on
+			}
+			stall(true)
+			defer stall(false)
+			claimOnceFree(ctx, t, d, run, time.Minute)
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			ctx, cancel := waitCtx()
 			defer cancel()
 			s := store.NewMemStore()
-			d := &dyingStore{Store: s, left: 1 << 30, once: true}
+			d := &dyingStore{Store: s, left: 1 << 30}
 			o := runtime.NewOrchestrator(d, tool.NewRegistry(), []runtime.Agent{{Name: "hangs", Model: "m", Provider: &slowProvider{delay: time.Hour}}})
 			o.Owner, o.Lease = "first", 30*time.Millisecond
 			if o.IdleWarnAfter = 0; name == "failed write" {
 				o.IdleWarnAfter = 20 * time.Millisecond // the only writes while the model call hangs
+				o.Lease = time.Minute
 			}
 			sid, _ := s.CreateSession(ctx, store.Session{TenantID: core.DefaultTenant, CreatedBy: core.DefaultPrincipal})
 			run, err := o.StartRun(ctx, runtime.StartRunInput{SessionID: sid, Workflow: oneStage("hangs")})
@@ -186,9 +189,11 @@ func TestLostRunStopsAtOnce(t *testing.T) {
 			for events, _ := s.ListRunEvents(ctx, core.DefaultTenant, run, 0, 0); len(events) < 4; events, _ = s.ListRunEvents(ctx, core.DefaultTenant, run, 0, 0) {
 				time.Sleep(time.Millisecond)
 			}
-			lose(ctx, d, run)
-			if _, err := o.Wait(ctx, core.DefaultTenant, run); err == nil || ctx.Err() != nil {
-				t.Fatalf("still executing the lost run: %v", err)
+			lose(ctx, t, d, run)
+			for o.ActiveRuns() > 0 {
+				if time.Sleep(time.Millisecond); ctx.Err() != nil {
+					t.Fatal("still executing the lost run")
+				}
 			}
 			if r, _ := s.GetRun(context.Background(), core.DefaultTenant, run); r.Status.Terminal() {
 				t.Fatalf("the lost run is %s", r.Status)

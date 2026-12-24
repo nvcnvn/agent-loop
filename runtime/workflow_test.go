@@ -659,15 +659,12 @@ func TestResumeFailedRun(t *testing.T) {
 	events, _ := s.ListRunEvents(ctx, core.DefaultTenant, res.RunID, 0, 0)
 	byResumer := 0
 	for _, ev := range events {
-		if ev.TaskID == "" && strings.Contains(string(ev.Payload), "resumed") {
-			if ev.ActorID != resumer {
-				t.Fatalf("%s %s: actor %s, want the resumer", ev.Type, ev.Payload, ev.ActorID)
-			}
+		if ev.Type == core.EvRunStateChanged && strings.Contains(string(ev.Payload), "resumed") && ev.ActorID == resumer {
 			byResumer++
 		}
 	}
-	if byResumer != 2 {
-		t.Fatalf("%d resumption events, want run_state_changed and run_resumed", byResumer)
+	if byResumer != 1 {
+		t.Fatalf("%d state changes by the resumer, want 1", byResumer)
 	}
 	if err := orch.Resume(ctx, core.DefaultTenant, res.RunID, core.DefaultPrincipal); !errors.Is(err, core.ErrConflict) {
 		t.Fatalf("resume of a succeeded run: err=%v want ErrConflict", err)

@@ -5,57 +5,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"time"
 
 	"github.com/nvcnvn/agent-loop/core"
 	"github.com/nvcnvn/agent-loop/model"
 	"github.com/nvcnvn/agent-loop/store"
 )
 
-// Resume continues the tenant's unfinished, failed or timed-out run that no live process executes; by is who asked.
+// Resume puts the tenant's failed, timed-out or paused run back in the queue,
+// or an unfinished one that no live process holds; by is who asked.
 func (o *Orchestrator) Resume(ctx context.Context, tenant core.TenantID, runID core.RunID, by core.PrincipalID) error {
-	return o.resume(ctx, tenant, runID, by, false)
-}
-
-// Recover resumes every unfinished run no live process holds and returns how many it resumed.
-func (o *Orchestrator) Recover(ctx context.Context) (int, error) {
-	runs, err := o.Store.ListUnfinishedRuns(ctx)
-	if len(runs) == 0 && err != nil {
-		return 0, err
-	}
-	errs := []error{err}
-	resumed := 0
-	for _, run := range runs {
-		if run.Status == core.RunPaused {
-			continue
-		}
-		if err := o.resume(ctx, run.TenantID, run.ID, core.SystemPrincipal, true); errors.Is(err, core.ErrConflict) {
-			continue
-		} else if err != nil {
-			errs = append(errs, fmt.Errorf("run %s: %w", run.ID, err))
-			continue
-		}
-		resumed++
-	}
-	return resumed, errors.Join(errs...)
-}
-
-// maxStalls is how many processes in a row may stop executing a run, without
-// handing it over or storing the result of one step, before it fails.
-const maxStalls = 5
-
-func (o *Orchestrator) resume(ctx context.Context, tenant core.TenantID, runID core.RunID, by core.PrincipalID, force bool) error {
-	runCtx, st, err := o.claim(runID, tenant)
-	if err != nil {
-		return err
-	}
-	started := false
-	defer func() {
-		if !started {
-			o.unclaim(runID, st)
-		}
-	}()
-	// Read only after claiming, so a run that just finished here is seen as terminal.
 	run, err := o.Store.GetRun(ctx, tenant, runID)
 	if err != nil {
 		return err
@@ -63,67 +21,71 @@ func (o *Orchestrator) resume(ctx context.Context, tenant core.TenantID, runID c
 	if run.Status == core.RunSucceeded || run.Status == core.RunCanceled {
 		return fmt.Errorf("run %s already %s: %w", run.ID, run.Status, core.ErrConflict)
 	}
-	claim, err := o.Store.ClaimRun(ctx, tenant, runID, o.Owner, o.Lease)
+	if _, err := o.storedInput(ctx, run); err != nil {
+		return err
+	}
+	claim, err := o.Store.ClaimRun(ctx, tenant, runID, o.Owner+"/resume", o.Lease)
 	if err != nil {
 		return err
 	}
-	st.token = claim.Token
-	defer func() {
-		if !started {
-			o.giveUp(ctx, tenant, runID, claim.Token)
-		}
-	}()
+	change := store.Change{TenantID: tenant, RunID: runID, Token: claim.Token, Run: store.RunUpdate{Release: true}}
 	// The process that held the run may have changed it until the claim.
-	if run, err = o.Store.GetRun(ctx, tenant, runID); err != nil {
-		return err
+	if run, err = o.Store.GetRun(ctx, tenant, runID); err == nil && (run.Status == core.RunSucceeded || run.Status == core.RunCanceled) {
+		err = fmt.Errorf("run %s already %s: %w", run.ID, run.Status, core.ErrConflict)
 	}
-	if run.Status == core.RunSucceeded || run.Status == core.RunCanceled {
-		return fmt.Errorf("run %s already %s: %w", run.ID, run.Status, core.ErrConflict)
+	if err == nil {
+		if run.Status.Terminal() || run.Status == core.RunPaused {
+			reopened := scope{tenant: tenant, session: run.SessionID, run: runID}.event(core.EvRunStateChanged, core.VisibilityPublic,
+				map[string]any{"status": core.RunQueued, "reason": runReopened, "runtime": run.Usage.Runtime})
+			reopened.ActorID = by
+			completeEvent(&reopened)
+			change.Run.Status, change.Events = core.RunQueued, []core.Event{reopened}
+		}
+		err = o.enqueue(ctx, change)
+	}
+	if err != nil {
+		o.giveUp(ctx, claim)
+	}
+	return err
+}
+
+// maxStalls is how many processes in a row may stop executing a run, without
+// handing it over or storing the result of one step, before it fails.
+const maxStalls = 5
+
+// begin loads a claimed run to go on after its last stored step, or gives it
+// its final status and returns nil when it should not go on.
+func (o *Orchestrator) begin(ctx context.Context, claim store.Claim, st *runState) (*StartRunInput, error) {
+	run, err := o.Store.GetRun(ctx, claim.TenantID, claim.RunID)
+	if err != nil {
+		return nil, err
 	}
 	prior, err := o.loadProgress(ctx, run)
-	if err != nil {
-		return err
+	if err != nil && !(run.CancelRequested && errors.Is(err, errUnreadable)) {
+		return nil, err
 	}
-	reopen := run.Status.Terminal() || run.Status == core.RunPaused
-	if reopen {
-		prior.reopen()
-	}
-	if run.CancelRequested {
-		return o.endUnexecuted(ctx, run, claim, prior, core.RunCanceled, "canceled while no process executed it")
-	}
-	if claim.Stalls >= maxStalls {
-		return o.endUnexecuted(ctx, run, claim, prior, core.RunFailed,
+	switch {
+	case run.CancelRequested:
+		return nil, o.endUnexecuted(ctx, run, claim, prior, core.RunCanceled, "canceled while no process executed it")
+	case claim.Stalls >= maxStalls:
+		return nil, o.endUnexecuted(ctx, run, claim, prior, core.RunFailed,
 			fmt.Sprintf("the last %d processes executing the run stopped without storing the result of a step", claim.Stalls))
+	case run.ParentRunID != "": // only the process that began a re-execution has the recorded results
+		return nil, o.endUnexecuted(ctx, run, claim, prior, core.RunFailed, "the process re-executing the run stopped")
 	}
 	in, err := o.storedInput(ctx, run)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	in.prior = prior
-	if err := o.admit(force); err != nil {
-		return err
-	}
+	in.prior, in.ran = prior, run.Usage.Runtime-prior.ranBefore
 	o.restoreBudget(run, prior)
 	st.usage, st.prior = run.Usage, prior
+	if run.Status == core.RunQueued && run.StartedAt.IsZero() && prior.total == 0 {
+		return &in, nil
+	}
 	stages, tasks := prior.completed()
-	resumed := in.scope(runID, "").event(core.EvSystem, core.VisibilityInternal,
-		map[string]any{"event": "run_resumed", "from_status": run.Status, "reused_stages": stages, "reused_tasks": tasks})
-	resumed.ActorID = by
-	change := store.Change{RunID: runID, Events: []core.Event{resumed}}
-	if reopen {
-		reopened := stateEvent(in.scope(runID, ""), core.RunQueued, runReopened)
-		reopened.ActorID = by
-		change.Run.Status = core.RunQueued
-		change.Events = []core.Event{reopened, resumed}
-	}
-	if err := o.commit(ctx, change); err != nil {
-		o.Budget.Forget(runID)
-		o.release()
-		return err
-	}
-	started = true
-	go o.queueAndExecute(runCtx, run.ID, in, st)
-	return nil
+	return &in, o.emit(ctx, in.scope(run.ID, "").event(core.EvSystem, core.VisibilityInternal,
+		map[string]any{"event": "run_resumed", "from_status": run.Status, "reused_stages": stages, "reused_tasks": tasks}))
 }
 
 // storedInput rebuilds the start input of a stored run, with the agents it started with.
@@ -172,15 +134,18 @@ func (o *Orchestrator) restoreBudget(run store.Run, prior *progress) {
 	}
 }
 
-// endUnexecuted gives a run this process claimed but does not execute its final status.
-func (o *Orchestrator) endUnexecuted(ctx context.Context, run store.Run, claim store.Claim, prior *progress, status core.RunStatus, reason string) error {
+// endUnexecuted gives a run this process claimed but does not execute its final status, after events.
+func (o *Orchestrator) endUnexecuted(ctx context.Context, run store.Run, claim store.Claim, prior *progress, status core.RunStatus, reason string, events ...core.Event) error {
 	at := scope{tenant: run.TenantID, session: run.SessionID, run: run.ID}
-	events, err := o.withdrawAll(ctx, at, claim.Token, prior)
+	withdrawn, err := o.withdrawAll(ctx, at, claim.Token, prior)
 	if err != nil {
 		return err
 	}
 	ended := at.event(core.EvRunStateChanged, core.VisibilityPublic, map[string]any{"status": status, "failure_reason": reason})
-	events = append(events, ended)
+	if len(events) > 0 {
+		ended.ActorID = events[0].ActorID
+	}
+	events = append(append(events, withdrawn...), ended)
 	for i := range events {
 		events[i].ID = core.EventID(core.NewID())
 		completeEvent(&events[i])
@@ -191,25 +156,4 @@ func (o *Orchestrator) endUnexecuted(ctx context.Context, run store.Run, claim s
 		Tasks: prior.abandoned(), Events: events,
 	})
 	return err
-}
-
-// KeepRecovering calls Recover every interval until ctx ends, taking over the runs of processes that died.
-func (o *Orchestrator) KeepRecovering(ctx context.Context, every time.Duration) {
-	if every <= 0 {
-		return
-	}
-	t := time.NewTicker(every)
-	defer t.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-t.C:
-		}
-		if n, err := o.Recover(ctx); err != nil {
-			o.Log.ErrorContext(ctx, "recover runs", "resumed", n, "err", err)
-		} else if n > 0 {
-			o.Log.InfoContext(ctx, "took over unfinished runs", "count", n)
-		}
-	}
 }

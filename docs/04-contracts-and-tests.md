@@ -103,27 +103,34 @@ Cancellation: `POST /v1/runs/{rid}/cancel`, with an optional `{"reason": "..."}`
 bytes, records an `audit` `system_event_recorded` event (`"event": "run_cancel_requested"`,
 `reason`) whose `actor_id` is the caller's principal, and records the request with the run. The
 process executing the run stops it at once if it is the one asked, and otherwise within a third of
-the lease; a run no process holds is canceled when it is next recovered. A finished run answers
-409. Audit events are served to the roles that read `audit` visibility.
+the lease; the process asked ends a run that no process holds itself. A finished run answers 409.
+Audit events are served to the roles that read `audit` visibility.
 
-Run ownership: every process sharing a store has an `Owner` name (`-owner` or `AGENT_LOOP_OWNER`,
-by default host/pid) and holds each run it executes by a lease of `Orchestrator.Lease` (30s),
-renewed every third of it and measured by the store's clock. Creating a run leases it to its
-creator in the same write, and resuming one claims it; a run another process holds answers resume
-with 409. A process stops executing a run when another process took it or when it could not renew
-the lease for a whole lease period. Every claim has a token, checked in the transaction of each
-write, so a process that lost the run stores nothing more. Every process recovers at startup, and then
-every lease period, the unfinished runs whose lease has passed (paused runs excepted), so a dead
-process's runs are taken over within two lease periods. A graceful shutdown releases the leases of
-the runs it checkpoints so another process takes them at its next recovery, and a process
-restarted with the same `Owner` takes its own back at once. A run that began running 5 times in
-a row and each time its process stopped before a model reply or tool result was stored fails; waiting
-in the queue or for a person does not count.
+The queue: a run waits in the `runs` table until a process claims it, whichever started it, so
+processes sharing a store share the work. A process claims while it executes fewer than
+`max_active_runs`: the tenant with the fewest runs executing comes first, then the run queued longest,
+and `per_tenant` and `per_workflow` count the runs of all processes. A start is refused as overloaded
+once `max_queued_runs` runs wait beyond the free slots of the process asked, and so is a resume; a
+run that goes on by itself, after a restart or an answer, never is. Processes hear of a run by `NOTIFY` and look for themselves every third of the lease.
+
+Run ownership: every process has an `Owner` name (`-owner` or `AGENT_LOOP_OWNER`, by default
+host/pid) that no other running process may have. It holds each run it executes by a lease of
+`Orchestrator.Lease` (30s), renewed every third of it and measured by the store's clock; resuming a
+run another process holds answers 409. A process stops executing a run when another took it or when it
+could not renew the lease for a whole lease period, and any process claims a run whose lease passed.
+Every claim has a token, checked in the transaction of each write, so a process that lost the run stores
+nothing more. A process restarted with the same `Owner` takes its own runs back at once. A run that
+began running 5 times in a row and each time its process stopped before a model reply or tool result
+was stored fails; waiting in the queue or for a person does not count.
+
+Shutdown: a process claims nothing more, finishes the model and tool calls it is making, and hands
+each run over before the next one. Calls still going after `-shutdown-timeout` are cut off; a store
+that does not answer delays the end by at most a lease period more.
 
 Steps: what belongs together is stored in one transaction: a run's status and its event, a task and
 its message and events, a tool's result and its artifacts, each with the usage so far. If a write
 fails, the process stops the run there and stores nothing more, not even a final status, and `Wait`
-returns the store's error; the run is recovered once its lease passes.
+returns the store's error; any process may go on with the run after a lease period.
 
 Resume: a run goes on after its last stored step, with the agents it started with.
 - A completed stage keeps its outputs, whichever of its agents failed, and a completed task its answer.
@@ -135,7 +142,8 @@ Resume: a run goes on after its last stored step, with the agents it started wit
   idempotent or without side effects; otherwise the model is told that the call was interrupted and
   may or may not have taken effect. A tool with an unknown idempotency hint and a side effect counts
   as not repeatable.
-- The run keeps its usage, and gets `max_runtime` again.
+- The run keeps its usage. It has the rest of its `max_runtime`, or all of it again when a person
+  resumed it.
 - Its approvals and questions stay open while no process executes it, and a decision taken then counts.
   Each is asked once, and an approval counts only for what it was asked about: a stage that starts
   again after a hand-back, or gives another output, needs a new one. When a person resumes a run that
@@ -147,6 +155,8 @@ everything the run does waits for an approval or an answer. The approvals that o
 are requested together; each call still waits for the calls before it that may not run in parallel
 with it. The run is `awaiting_approval` while any is open. When the task or stage that asked fails or
 times out, or the run ends, what it still waited for becomes `canceled`, which is not a refusal.
+A run that did nothing but wait for `Orchestrator.ParkAfter` (1s) is parked: it takes no process,
+lease or slot until an answer, an expiry or a cancel puts it back in the queue, at the place it had.
 
 ### 2. SSE Event Contract
 
@@ -291,8 +301,8 @@ settings: the named workflow templates, history compaction, the tool policy (§8
 approval, budgets and per-tool `timeouts`) and `tenant_tool_policies`, the loop response and cost approval threshold (§8), the
 artifact size cap (`max_artifact_bytes`, §10), the run `limits` (`default` fills what a run does
 not ask for, `max` caps what it may), the worker pool (`concurrency`: `max_active_runs` executing,
-`max_queued_runs` waiting in first-in-first-out order beyond them, and `per_tenant`,
-`per_workflow`, `per_agent` and `per_tool` bounds), `approval_timeout`, `idle_warn_after`,
+`max_queued_runs` waiting beyond them (§1), and `per_tenant`, `per_workflow`, `per_agent` and
+`per_tool` bounds), `approval_timeout`, `idle_warn_after`,
 `max_history_messages`, `tool_retry`, the `retention` of idle sessions and of memories
 (`{"sessions", "memories"}`, durations; `cmd/agent-loop` applies it at startup and every hour), the
 MCP servers (`mcp_servers`, and `tenant_mcp_servers` per tenant), in `visibility` which event visibilities each role reads, and in `redact` more patterns
@@ -596,8 +606,8 @@ Decide v1 deployment mode explicitly:
   rotated by putting a new one first; events and messages are never rewritten, so every key that
   sealed a row still kept must stay listed. Workflows, agent definitions, session titles, run
   failure reasons, task errors, IDs, statuses, timestamps and memory embeddings stay plain. A store
-  without the key fails to read a sealed value (`pg.ErrSealed`); recovery skips such runs and
-  reports them.
+  without the key fails to read a sealed value (`pg.ErrSealed`), and gives such a run back to the
+  queue for a lease period.
 
 ### 10. Storage and Artifact Contract
 
@@ -785,6 +795,12 @@ task carries the same code as `fatal` on `tool_call_completed`.
    the run works (`TestClockRunsWhileAnythingWorks`).
 8. One reply's approvals are asked for together, and hold up only what comes after them
    (`TestApprovalsOfOneReplyAreAskedTogether`).
+9. A run that only waits takes no slot, and goes on after an answer, an expiry or a cancel
+   (`TestParkedRunLeavesItsPlaceToOthers`, `TestAnswerWhileParkingIsNotMissed`,
+   `TestRunIsParkedAsOftenAsItAsks`); parking gives it no more running time
+   (`TestParkingDoesNotGiveARunMoreTime`).
+10. Withdraw what the rest of a failed run still asks, and nothing on a shutdown
+   (`TestFailedCallWithdrawsTheQuestionsOfTheOthers`, `TestShutdownLeavesEveryQuestionOpen`).
 
 ### Memory and Retrieval
 
@@ -804,17 +820,20 @@ task carries the same code as `fatal` on `tool_call_completed`.
 
 1. Emit traces across model calls, tool calls, and sub-agent boundaries.
 2. Emit metrics for latency, token use, cost, queue depth, failures, retries, and tool usage.
-3. Gracefully shut down workers and recover queued/running work after restart.
+3. Shut down between the steps of each run, without paying for a call twice, and go on after a restart
+   (`TestShutdownHandsOverBetweenSteps`, `TestShutdownDuringAToolCallMakesNoFurtherModelCall`,
+   `TestShutdownDoesNotWaitForPeople`).
 4. Apply backpressure when queue depth exceeds configured limits.
 5. Take limits, the worker pool and tool settings from the config file and environment
    (`TestConfigSetsLimitsPoolAndTools`).
-6. Lease runs across processes sharing a store: one executes each, a cancel reaches it, a shutdown
+6. Share the queue among processes (`TestProcessesShareTheQueue`, `storetest.Queue`).
+7. Lease runs across processes sharing a store: one executes each, a cancel reaches it, a shutdown
    hands its runs over, a process that cannot renew stops, a finished run's lease is free when
    `Wait` returns, and a run canceled while unheld ends with its tasks and approvals closed
    (`TestRunsLeasedAcrossProcesses`, `TestLeaseReleasedBeforeWaitReturns`,
    `TestLocalCancelIsRecorded`, `TestRecoverCancelsRequestedRunCleanly`, `storetest.Leases`,
    `storetest.Commits`).
-7. Survive injected failures: a model connection dropped before replying, or a reply cut off
+8. Survive injected failures: a model connection dropped before replying, or a reply cut off
    before its first delta over HTTP/1.1 or HTTP/2, is retried (`TestModelNetworkLossIsRetried`,
    `TestHTTP2StreamResetMidwayIsUnexpectedEOF`); a reply cut off later fails the call, since its
    start already reached the client. An MCP server's lost connection is reopened and its

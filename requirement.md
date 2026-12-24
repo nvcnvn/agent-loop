@@ -345,16 +345,16 @@ Requirements:
 
 Operational requirements:
 - [x] Graceful shutdown: on SIGINT/SIGTERM `cmd/agent-loop` stops accepting requests and runs, closes
-  SSE streams, lets runs drain for `-shutdown-timeout`, then checkpoints the rest (left unfinished
-  for `Recover`).
-- [x] Job recovery after process restart: `cmd/agent-loop` calls `Orchestrator.Recover` at startup and
-  then every lease period, which resumes every unfinished run no live process holds.
+  SSE streams, and hands each run over after its current model or tool calls, which it cuts off after
+  `-shutdown-timeout`.
+- [x] Job recovery after process restart: every process runs `Orchestrator.Serve`, which claims the
+  unfinished runs no live process holds.
 - [x] Liveness endpoint (`/healthz`).
 - [x] Readiness endpoint that checks the database (`/readyz`).
-- [x] Backpressure handling: at most `MaxActiveRuns` runs execute, up to `MaxQueuedRuns` more wait in
-  `queued`, and StartRun beyond that fails with `core.ErrOverloaded` (REST 503 with `Retry-After`).
+- [x] Backpressure handling: at most `MaxActiveRuns` runs execute per process, up to `MaxQueuedRuns` wait
+  in `queued` for all of them, and StartRun beyond that fails with `core.ErrOverloaded` (REST 503 with `Retry-After`).
 - [x] Configurable worker pool and queueing model (`concurrency` in the config file: runs executing,
-  runs queued first-in-first-out, and per-tenant, workflow, agent and tool bounds).
+  runs queued in PostgreSQL for any process, tenants in turn, and per-tenant, workflow, agent and tool bounds).
 - [x] Server timeouts (read header, read, idle) and request body size limits (`api.Server.HTTPServer`,
   `MaxBodyBytes`).
 - [x] Versioned schema migrations (`store/pg/migrations`, applied by `pg.Store.Migrate`).

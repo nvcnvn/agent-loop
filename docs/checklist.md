@@ -9,8 +9,8 @@ concurrency**, **PostgreSQL for everything it can do**.
 
 The shape is right. Agents called as tools (`delegate`), a small stage graph stored as data, an
 append-only event log and leases in Postgres are where other projects arrived after trying more
-complicated designs. The gaps are in what happens when a run waits for a person, and when someone
-wants to change a run that is already going.
+complicated designs. The gaps are in what happens when someone wants to change a run that is already
+going.
 
 | Project | What it teaches |
 | --- | --- |
@@ -25,29 +25,11 @@ wants to change a run that is already going.
 
 ## Checklist
 
-Do the groups in order; each relies on the ones before it. **Blocker** marks what must be done before
-a production deployment. *Tested* means a throwaway test showed the behaviour; *read* means it was
-found in the code. Sizes: S under a day of a person's work, M a few days, L a week or more.
+Do the groups in order; each relies on the ones before it. *Tested* means a throwaway test showed
+the behaviour; *read* means it was found in the code. Sizes: S under a day of a person's work, M a few
+days, L a week or more.
 
-### 1. Waiting for a person costs nothing
-
-- [ ] Park a waiting run (L, tested). It holds its goroutine, lease and slot, so with one slot the next
-  run stayed queued. Release all three, and requeue the run in the transaction that stores the answer.
-
-### 2. Postgres is the queue
-
-- [ ] Let any process take the next run (L, tested). Queues are in each process's memory: one replica
-  refused a run as overloaded while another was idle. Queue on the `runs` table and claim with
-  `FOR UPDATE SKIP LOCKED`; `NOTIFY` only wakes the claimers. `MaxQueuedRuns` counts the table.
-- [ ] Make tenant and workflow limits hold across processes (M, read). `per_tenant: 8` on three replicas
-  allows 24. Count running runs when claiming, and take tenants in turn so one cannot starve the rest.
-- [ ] Recover only what needs it (S, read). Every process reads every unfinished run, its workflow and
-  input included, each lease period, and no index on `runs` covers status. Select expired leases only,
-  with a partial index.
-- [ ] Hand runs over at a step boundary on shutdown (S, read). Shutdown waits for whole runs, then cuts
-  off calls that are already paid for. Stop each run after its current model call or tool batch.
-
-### 3. Steer a run that is going
+### 1. Steer a run that is going
 
 - [ ] Deliver a message to a running run (M, tested). "STOP, wrong customer", posted while a run waited
   for approval, was stored but the model never saw it. Store it as input of the run and add it at the
@@ -64,7 +46,7 @@ found in the code. Sizes: S under a day of a person's work, M a few days, L a we
 - [ ] Say what a second run in a busy session does (S, read). Today both run at once and neither sees
   the other. Add `on_active`: `parallel` (as now, the default), `enqueue`, `reject` or `interrupt`.
 
-### 4. Less to write and less to read
+### 2. Less to write and less to read
 
 - [ ] Typed tools (M, read). A tool needs hand-written JSON Schema and decodes its own JSON. Add
   `tool.New(name, description, func(ctx, In) (Out, error))`, deriving both schemas from the types; keep
@@ -81,7 +63,7 @@ found in the code. Sizes: S under a day of a person's work, M a few days, L a we
   lists interfaces such as `Scheduler`, and the README and `04` still tell the project's history.
   Describe only what exists.
 
-### 5. Know that it works
+### 3. Know that it works
 
 - [ ] A small `eval` command (M). Run recorded cases several times against a live model, check the end
   state in code, and report success, tokens, cost and time for two configurations side by side, one of

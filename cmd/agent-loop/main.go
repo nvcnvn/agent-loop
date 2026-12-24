@@ -59,7 +59,7 @@ func main() {
 	trustHeaders := flag.Bool("trust-identity-headers", false, "take the tenant and principal from X-Tenant-ID/X-Principal-ID without authentication (local development only)")
 	configPath := flag.String("config", os.Getenv("AGENT_LOOP_CONFIG"), "JSON file of agents, workflow templates, compaction, tool policy, limits, worker pool and MCP servers, with ${VAR} read from the environment (see README); default $AGENT_LOOP_CONFIG; without one the server has one echo agent")
 	owner := flag.String("owner", os.Getenv("AGENT_LOOP_OWNER"), "this process's name in run leases, unique among processes sharing the database and kept across restarts so a restart takes its runs back at once; default host/pid, default $AGENT_LOOP_OWNER")
-	drain := flag.Duration("shutdown-timeout", 30*time.Second, "on SIGINT/SIGTERM, how long to let requests and runs finish before checkpointing runs")
+	drain := flag.Duration("shutdown-timeout", 30*time.Second, "on SIGINT/SIGTERM, how long to let requests and the runs' current model and tool calls finish")
 	flag.Parse()
 	redactor, err := observe.NewRedactor(observe.DefaultRedactPatterns...)
 	if err != nil {
@@ -122,20 +122,14 @@ func main() {
 	if *owner != "" {
 		orch.Owner = *owner
 	}
-	if n, err := orch.Recover(context.Background()); err != nil {
-		slog.Error("recover runs", "resumed", n, "err", err)
-	} else if n > 0 {
-		slog.Info("resumed unfinished runs", "count", n)
-	}
-
 	purging, stopPurging := context.WithCancel(context.Background())
 	defer stopPurging()
 	if orch.Retention != (runtime.Retention{}) {
 		go orch.KeepPurging(purging, time.Hour)
 	}
-	recovering, stopRecovering := context.WithCancel(context.Background())
-	defer stopRecovering()
-	go orch.KeepRecovering(recovering, orch.Lease)
+	serving, stopServing := context.WithCancel(context.Background())
+	defer stopServing()
+	go orch.Serve(serving)
 
 	srv := api.NewServer(orch, persistence)
 	srv.Debug = *debug
@@ -156,7 +150,7 @@ func main() {
 	case <-signals.Done():
 	}
 
-	stopRecovering()
+	stopServing()
 	slog.Info("shutting down", "timeout", *drain)
 	ctx, cancel := context.WithTimeout(context.Background(), *drain)
 	defer cancel()
@@ -164,7 +158,7 @@ func main() {
 		slog.Error("http shutdown", "err", err)
 	}
 	if err := orch.Shutdown(ctx); err != nil {
-		slog.Warn("runs still executing were checkpointed for the next start", "err", err)
+		slog.Warn("model or tool calls were cut off; other processes go on with their runs", "err", err)
 	}
 	for _, c := range mcpClients {
 		_ = c.Close()

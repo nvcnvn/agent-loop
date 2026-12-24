@@ -36,6 +36,13 @@ func (f *flakyLeases) RenewClaim(ctx context.Context, id core.RunID, token int64
 	return f.Store.RenewClaim(ctx, id, token, lease)
 }
 
+func (f *flakyLeases) NextRun(ctx context.Context, w store.Worker) (store.Claim, error) {
+	if f.broken.Load() {
+		return store.Claim{}, errors.New("database unreachable")
+	}
+	return f.Store.NextRun(ctx, w)
+}
+
 // process is one of several orchestrators sharing a store, as API replicas do.
 func process(t *testing.T, s store.Store, owner string, prov model.Provider) *runtime.Orchestrator {
 	t.Helper()
@@ -45,7 +52,7 @@ func process(t *testing.T, s store.Store, owner string, prov model.Provider) *ru
 	return o
 }
 
-// Acceptance: §Observability and Operations #6 – processes sharing a store run each run once, hand runs over and cancel each other's.
+// Acceptance: §Observability and Operations #7 – processes sharing a store run each run once, hand runs over and cancel each other's.
 func TestRunsLeasedAcrossProcesses(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -89,6 +96,9 @@ func TestRunsLeasedAcrossProcesses(t *testing.T) {
 		}
 		if res, err := fast.Wait(ctx, core.DefaultTenant, runID); err != nil || res.Outputs["s"] != "finished by d" {
 			t.Fatalf("res=%+v err=%v", res, err)
+		}
+		if err := fast.Shutdown(ctx); err != nil { // or it may claim the run of the next test
+			t.Fatal(err)
 		}
 	})
 
@@ -192,5 +202,12 @@ func TestRecoverCancelsRequestedRunCleanly(t *testing.T) {
 	}
 	if a, _ := s.GetApproval(ctx, core.DefaultTenant, approval); a.Status == "requested" {
 		t.Fatal("approval left pending")
+	}
+}
+
+func TestOrchestratorsOfOneProcessHaveTheirOwnNames(t *testing.T) {
+	a, b := runtime.NewOrchestrator(store.NewMemStore(), nil, nil), runtime.NewOrchestrator(store.NewMemStore(), nil, nil)
+	if a.Owner == b.Owner {
+		t.Fatalf("both are %s, so each would take the other's runs for its own", a.Owner)
 	}
 }
