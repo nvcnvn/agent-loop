@@ -82,7 +82,7 @@ func (o *Orchestrator) ReExecute(ctx context.Context, tenant core.TenantID, runI
 
 // recordedOutputs collects the run's model exchanges, tool results and the messages it got.
 func recordedOutputs(events []core.Event) (*model.Replayer, *toolReplay, *wordsReplay, error) {
-	words := &wordsReplay{asked: map[string]bool{}}
+	words := &wordsReplay{answered: map[string]int{}}
 	requests := map[core.StepID]model.ChatRequest{}
 	inputs := map[core.StepID]string{}
 	results := map[core.StepID]toolResult{}
@@ -100,7 +100,6 @@ func recordedOutputs(events []core.Event) (*model.Replayer, *toolReplay, *wordsR
 				return nil, nil, nil, fmt.Errorf("%w: model call %s has no stored request", ErrNotRecorded, ev.StepID)
 			}
 			requests[ev.StepID] = *h.Request
-			words.asked[string(mustJSON(h.Request.Messages))] = true
 		case core.EvModelCompleted:
 			var h struct {
 				Response *model.ChatResponse `json:"response"`
@@ -108,6 +107,7 @@ func recordedOutputs(events []core.Event) (*model.Replayer, *toolReplay, *wordsR
 			if err := json.Unmarshal(ev.HiddenPayload, &h); err != nil || h.Response == nil {
 				return nil, nil, nil, fmt.Errorf("%w: model call %s has no stored response", ErrNotRecorded, ev.StepID)
 			}
+			words.answered[conversationKey(requests[ev.StepID].Messages)]++
 			exchanges = append(exchanges, model.Exchange{Request: requests[ev.StepID], Response: *h.Response})
 		case core.EvToolScheduled:
 			var p struct {
@@ -212,8 +212,7 @@ func (o *Orchestrator) replayOrchestrator(p model.Provider, tools tool.Executor)
 	return c, nil
 }
 
-// copyHistory creates a session holding the messages the run's agents saw:
-// those of its session from before the run started, except its own.
+// copyHistory creates a session holding the history the run's agents saw.
 func (o *Orchestrator) copyHistory(ctx context.Context, run store.Run) (core.SessionID, error) {
 	orig, err := o.Store.GetSession(ctx, run.TenantID, run.SessionID)
 	if err != nil {
@@ -223,20 +222,17 @@ func (o *Orchestrator) copyHistory(ctx context.Context, run store.Run) (core.Ses
 	if err != nil {
 		return "", err
 	}
-	msgs, err := o.Store.ListMessages(ctx, run.TenantID, run.SessionID)
+	msgs, err := o.messagesBefore(ctx, run)
 	if err != nil {
-		return "", err
-	}
-	if msgs, err = o.withoutWords(ctx, run.TenantID, run.ID, msgs); err != nil {
 		return "", err
 	}
 	copied := map[string]string{}
 	for _, m := range msgs {
-		if m.RunID == run.ID || !m.CreatedAt.Before(run.StartedAt) {
+		if m.RunID == run.ID {
 			continue
 		}
 		copied[m.ID] = core.NewID()
-		m.ID, m.SessionID, m.EventID = copied[m.ID], sid, ""
+		m.ID, m.SessionID, m.EventID, m.For = copied[m.ID], sid, "", ""
 		if m.Role == snapshotRole {
 			var s snapshot
 			if json.Unmarshal([]byte(m.Content), &s) == nil && s.ThroughID != "" {

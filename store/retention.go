@@ -11,8 +11,8 @@ import (
 // RetentionStore deletes what a retention policy no longer keeps.
 type RetentionStore interface {
 	// PurgeSessions deletes every session in which nothing happened since
-	// idleSince (no event, no memory saved to it) and no run is unfinished, with everything in it: its runs,
-	// tasks, events, messages, approvals, artifacts, participants and
+	// idleSince (no event, no memory saved to it) and every run has ended or is
+	// paused, with everything in it: its runs, tasks, events, messages, approvals, artifacts, participants and
 	// session-scoped memories. It returns how many sessions it deleted.
 	PurgeSessions(ctx context.Context, idleSince time.Time) (int, error)
 	// PurgeMemories deletes the memories saved before t and returns how many.
@@ -37,7 +37,7 @@ func (m *MemStore) PurgeSessions(_ context.Context, idleSince time.Time) (int, e
 		}
 	}
 	for _, r := range m.runs {
-		if !r.Status.Terminal() {
+		if r.Active() {
 			last[r.SessionID] = time.Now()
 		}
 	}

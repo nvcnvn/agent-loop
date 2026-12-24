@@ -234,6 +234,10 @@ select:focus {
   width: min(430px, 48%);
 }
 
+.agent-status.paused .activity-spinner {
+  visibility: hidden;
+}
+
 .agent-status {
   display: flex;
   align-items: center;

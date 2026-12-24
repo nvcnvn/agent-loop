@@ -52,7 +52,7 @@ Rules:
 - `archived` sessions are read-only but replayable.
 - Sessions are deleted by the deployment's retention policy, not by state: `retention.sessions`
   deletes a session in which nothing happened for that long (no event, no memory saved to it) and
-  no run is unfinished, with its runs, tasks, events, messages, approvals, artifacts, participants
+  every run has ended or is paused, with its runs, tasks, events, messages, approvals, artifacts, participants
   and session memories, and `retention.memories` deletes memories that old. Nothing is kept of
   them, so their runs can no longer be replayed or audited. There is no per-session
   `retention_policy` and no tombstone.
@@ -346,11 +346,16 @@ messages instead of the whole history. It is a session message with role `snapsh
 visibility, written by the run that made it, whose content is:
 - `summary`: the text agents see first, as a user turn "Summary of the earlier conversation: …"
 - `through_id`: the last summarized message; the messages after it, in the session's message order
-  (time written, then ID), follow the summary
+  (their place in the history), follow the summary
 - `through`: when that message was written, which snapshots without `through_id` are cut at
 - `messages`: how many messages the summary covers, across every earlier snapshot
 
 Rules:
+- A run's history is what was said before it first began, and stays that when it is resumed or
+  continued by another process. A person's message belongs to the run it starts, answers or tells
+  something (`for_run_id`), and takes its place in the history when that run begins. A run that
+  waited for its turn so sees the requests before its own, each followed by its answer, and not
+  those that wait behind it.
 - A run compacts when it starts, if the messages after the latest snapshot exceed
   `Compaction.MaxMessages` or `Compaction.MaxTokens` (characters / 4). The `Compaction.Agent`
   folds the previous summary and all but the last `KeepRecent` messages into a new summary.

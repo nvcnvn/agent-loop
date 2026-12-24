@@ -162,14 +162,15 @@ import (
 
 type Orchestrator interface {
     StartRun(ctx context.Context, input core.RunInput) (core.RunHandle, error)
-    // PostMessage stores a human message and answers the session's oldest open ask_human question
-    // with it (an approval with request gate "input"), or else tells the agents of its unfinished
-    // run; with Run, it checks the run first and starts it with the message as input "message"
-    // instead. PostedMessage reports the event, the run it answered, told or started, and whether
-    // an earlier post with the run's key had started it.
+    // PostMessage stores a human message together with what it does: it answers the session's oldest
+    // open ask_human question (an approval with request gate "input"), or else tells the agents of
+    // its unfinished run; with Run, it starts that run with the message as input "message" instead.
+    // An error means that nothing was stored. PostedMessage reports the event, the run it answered,
+    // told or started, and whether an earlier post with the run's key had started it.
     PostMessage(ctx context.Context, message HumanMessage) (PostedMessage, error)
-    // Resume records by as the actor of the events that mark the resumption.
-    Resume(ctx context.Context, tenantID core.TenantID, runID core.RunID, by core.PrincipalID) error
+    // Resume records by as the actor of the events that mark the resumption. The fields of limits
+    // that are set replace the run's, capped at MaxLimits.
+    Resume(ctx context.Context, tenantID core.TenantID, runID core.RunID, by core.PrincipalID, limits core.Limits) error
     // Cancel records by and reason in an audit event, then stops the run; a finished run gives
     // core.ErrConflict.
     Cancel(ctx context.Context, tenantID core.TenantID, runID core.RunID, by core.PrincipalID, reason string) error
@@ -252,11 +253,14 @@ type Change struct {
     RunID     core.RunID
     Token     int64
     Create    *Run
-    Run       RunUpdate // status with its reason, usage, output; Release gives the claim up,
-                        // until WakeAt, and only WhileOpen approvals are all undecided
+    WhenIdle  bool      // refuse Create while another run of the session is active
+    Run       RunUpdate // status with its reason, usage, output, limits; Release gives the claim
+                        // up, until WakeAt, and only WhileOpen approvals are all undecided;
+                        // WhileUnfinished refuses the change once the run has ended
     Tasks     []Task
     Messages  []MessageProjection
     Approvals []Approval
+    Answer    *Approval // resolves an open approval, or refuses the change when it is not open
     Artifacts []Artifact
     Events    []core.Event
 }

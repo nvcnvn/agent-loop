@@ -78,6 +78,11 @@ func TestRunsLeasedAcrossProcesses(t *testing.T) {
 		if res, _ := a.Wait(ctx, core.DefaultTenant, runID); res.Status != core.RunCanceled {
 			t.Fatalf("a's run after b canceled it: %+v", res)
 		}
+		for _, o := range []*runtime.Orchestrator{a, b} {
+			if err := o.Shutdown(ctx); err != nil { // or they may claim the run of the next test
+				t.Fatal(err)
+			}
+		}
 	})
 
 	t.Run("hand over on shutdown", func(t *testing.T) {
@@ -91,13 +96,10 @@ func TestRunsLeasedAcrossProcesses(t *testing.T) {
 		defer stop()
 		_ = c.Shutdown(now)
 		fast := process(t, shared, "d", model.NewMockProvider(model.MockResponse{Content: "finished by d"}))
-		if n, err := fast.Recover(ctx); n != 1 || err != nil {
-			t.Fatalf("d did not take over the released run: %d %v", n, err)
+		if res := takeOver(ctx, t, fast, runID); res.Outputs["s"] != "finished by d" {
+			t.Fatalf("%+v", res)
 		}
-		if res, err := fast.Wait(ctx, core.DefaultTenant, runID); err != nil || res.Outputs["s"] != "finished by d" {
-			t.Fatalf("res=%+v err=%v", res, err)
-		}
-		if err := fast.Shutdown(ctx); err != nil { // or it may claim the run of the next test
+		if err := fast.Shutdown(ctx); err != nil {
 			t.Fatal(err)
 		}
 	})
@@ -115,11 +117,8 @@ func TestRunsLeasedAcrossProcesses(t *testing.T) {
 			t.Fatalf("a process that lost its lease wrote a final status: %s", run.Status)
 		}
 		fast := process(t, shared, "f", model.NewMockProvider(model.MockResponse{Content: "finished by f"}))
-		if n, err := fast.Recover(ctx); n != 1 || err != nil {
-			t.Fatalf("f did not take over: %d %v", n, err)
-		}
-		if res, err := fast.Wait(ctx, core.DefaultTenant, runID); err != nil || res.Outputs["s"] != "finished by f" {
-			t.Fatalf("res=%+v err=%v", res, err)
+		if res := takeOver(ctx, t, fast, runID); res.Outputs["s"] != "finished by f" {
+			t.Fatalf("%+v", res)
 		}
 		if e.ActiveRuns() != 0 {
 			t.Fatal("the fenced process still executes the run")

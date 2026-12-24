@@ -37,6 +37,9 @@ func (m *MemStore) Commit(ctx context.Context, c Change) ([]core.Event, error) {
 		a.ID, a.CreatedAt, a.Status = cmp.Or(a.ID, core.ApprovalID(core.NewID())), orNow(a.CreatedAt, now), cmp.Or(a.Status, "requested")
 		m.approvals[a.ID] = &approvalEntry{approval: a, done: make(chan struct{})}
 	}
+	if a := c.Answer; a != nil {
+		m.resolve(*a)
+	}
 	for _, a := range c.Artifacts {
 		m.putArtifact(a, now)
 	}
@@ -81,6 +84,11 @@ func (m *MemStore) checkChange(c Change) error {
 	for _, id := range c.Run.WhileOpen {
 		if a, ok := m.approvals[id]; !ok || a.approval.Status != "requested" {
 			return fmt.Errorf("approval %s is resolved: %w", id, core.ErrConflict)
+		}
+	}
+	if a := c.Answer; a != nil {
+		if err := m.resolvable(c.TenantID, *a); err != nil {
+			return err
 		}
 	}
 	for _, t := range c.Tasks {

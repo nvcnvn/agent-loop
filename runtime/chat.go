@@ -70,10 +70,10 @@ type HumanMessage struct {
 	Role    string
 	Content string
 	// To is the run of the session it is meant for. When empty, that is the
-	// run whose question is open longest, or else the unfinished run started last,
-	// and one that is still queued only if no other is going.
+	// run whose question is open longest, or else the unfinished run started last;
+	// one that is queued only if no other is going, and a paused one last.
 	To core.RunID
-	// Run, when set, starts a run with the message as input "message" instead.
+	// Run, when set, is started with the message as its input "message" instead.
 	Run *StartRunInput
 }
 
@@ -90,59 +90,57 @@ type PostedMessage struct {
 	Replayed bool            `json:"replayed,omitempty"`
 }
 
-// PostMessage stores a human message in a session, as an event and a
-// message, and passes it on: it answers an open ask_human question, else each
+// PostMessage stores a human message in a session, as an event and a message,
+// together with what it does: it answers an open ask_human question, else each
 // agent of the unfinished run reads it before its next model call and before
-// its answer counts, else it stays in the session for the next run. With Run,
-// it checks that run first, then starts it; an error after the message is
-// stored comes back with the PostedMessage holding it. A message To a run that
-// has ended is refused with core.ErrConflict.
+// its answer counts, else it stays in the session for the next run; with Run
+// it starts that run. When that cannot be done, nothing is stored: a message To
+// a run that has ended is refused with core.ErrConflict.
 func (o *Orchestrator) PostMessage(ctx context.Context, m HumanMessage) (PostedMessage, error) {
 	if m.Run != nil {
 		return o.postAndStart(ctx, m)
 	}
-	message := scope{tenant: m.Tenant, session: m.Session}.event(core.EvHumanMessage, core.VisibilityParticipant, map[string]any{"role": m.Role, "content": m.Content})
-	message.ID, message.ActorID = core.EventID(core.NewID()), m.By
-	resolution := mustJSON(map[string]any{"message": m.Content, "event_id": message.ID})
-	var posted PostedMessage
 	for {
 		runs, err := o.listeners(ctx, m)
 		if err != nil {
-			return posted, err
+			return PostedMessage{}, err
 		}
 		question, err := o.openQuestion(ctx, m.Tenant, runs)
 		if err != nil {
-			return posted, err
+			return PostedMessage{}, err
 		}
-		var to core.RunID
-		if question.ID == "" && len(runs) > 0 {
-			to = runs[0].ID
+		var posted PostedMessage
+		c := m.change()
+		switch {
+		case question.ID != "":
+			posted.Answered, posted.Approval = question.RunID, question.ID
+			c.Messages[0].For = question.RunID
+			c.Answer = &store.Approval{ID: question.ID, Status: "approved", ResolvedBy: m.By,
+				Resolution: mustJSON(map[string]any{"message": m.Content, "event_id": c.Events[0].ID})}
+		case len(runs) > 0:
+			posted.Told = runs[0].ID
+			c.RunID, c.Run.WhileUnfinished = posted.Told, true
+			c.Messages[0].For, c.Events[0].RunID = posted.Told, posted.Told
 		}
-		if posted.Event.ID == "" || to != "" {
-			event, err := o.storeMessage(ctx, m, message, to, posted.Event.ID == "")
-			if to != "" && errors.Is(err, core.ErrConflict) {
-				continue
-			}
-			if err != nil {
-				return posted, err
-			}
-			if posted.Told = to; posted.Event.ID == "" {
-				posted.Event = event
-			}
-		}
-		if question.ID == "" {
-			return posted, nil
-		}
-		err = o.Approvals.ResolveApproval(ctx, m.Tenant, question.ID, "approved", m.By, resolution)
-		if errors.Is(err, core.ErrConflict) {
+		events, err := o.Store.Commit(ctx, c)
+		if len(runs) > 0 && errors.Is(err, core.ErrConflict) { // answered or ended meanwhile
 			continue
 		}
 		if err != nil {
-			return posted, err
+			return PostedMessage{}, err
 		}
-		posted.Answered, posted.Approval = question.RunID, question.ID
+		posted.Event = events[0]
 		return posted, nil
 	}
+}
+
+// change stores the message in its session.
+func (m HumanMessage) change() store.Change {
+	ev := scope{tenant: m.Tenant, session: m.Session}.event(core.EvHumanMessage, core.VisibilityParticipant, map[string]any{"role": m.Role, "content": m.Content})
+	ev.ID, ev.ActorID = core.EventID(core.NewID()), m.By
+	return store.Change{TenantID: m.Tenant, Events: []core.Event{ev}, Messages: []store.MessageProjection{{
+		SessionID: m.Session, EventID: ev.ID, Role: m.Role, Visibility: core.VisibilityParticipant, Content: m.Content,
+	}}}
 }
 
 func (o *Orchestrator) postAndStart(ctx context.Context, m HumanMessage) (PostedMessage, error) {
@@ -163,35 +161,17 @@ func (o *Orchestrator) postAndStart(ctx context.Context, m HumanMessage) (Posted
 	if existing != "" {
 		return PostedMessage{RunID: existing, Replayed: true}, nil
 	}
-	message := scope{tenant: m.Tenant, session: m.Session}.event(core.EvHumanMessage, core.VisibilityParticipant, map[string]any{"role": m.Role, "content": m.Content})
-	message.ID, message.ActorID = core.EventID(core.NewID()), m.By
-	event, err := o.storeMessage(ctx, m, message, "", true)
+	id, events, err := o.createRun(ctx, run, m.change())
 	if err != nil {
 		return PostedMessage{}, err
 	}
-	posted := PostedMessage{Event: event}
-	posted.RunID, err = o.createRun(ctx, run)
-	return posted, err
+	if len(events) == 0 {
+		return PostedMessage{RunID: id, Replayed: true}, nil
+	}
+	return PostedMessage{Event: events[0], RunID: id}, nil
 }
 
-// storeMessage stores the message's event, in the log of the run to if there
-// is one, and when first also the message.
-func (o *Orchestrator) storeMessage(ctx context.Context, m HumanMessage, message core.Event, to core.RunID, first bool) (core.Event, error) {
-	message.RunID = to
-	c := store.Change{TenantID: m.Tenant, RunID: to, Run: store.RunUpdate{WhileUnfinished: true}, Events: []core.Event{message}}
-	if first {
-		c.Messages = []store.MessageProjection{{SessionID: m.Session, EventID: message.ID, Role: m.Role, Visibility: core.VisibilityParticipant, Content: m.Content}}
-	} else {
-		c.Events[0].ID = core.EventID(core.NewID())
-	}
-	out, err := o.Store.Commit(ctx, c)
-	if err != nil {
-		return core.Event{}, err
-	}
-	return out[0], nil
-}
-
-// listeners returns the unfinished runs the message may be for: those that began before those still queued, and the latest first.
+// listeners returns the unfinished runs the message may be for: those going, those queued, then those paused, each the latest first.
 func (o *Orchestrator) listeners(ctx context.Context, m HumanMessage) ([]store.Run, error) {
 	if m.To != "" {
 		run, err := o.Store.GetRun(ctx, m.Tenant, m.To)
@@ -211,14 +191,11 @@ func (o *Orchestrator) listeners(ctx context.Context, m HumanMessage) ([]store.R
 		return nil, err
 	}
 	runs = slices.DeleteFunc(runs, func(r store.Run) bool { return r.Status.Terminal() })
-	queued := func(r store.Run) int {
-		if r.Status == core.RunQueued {
-			return 1
-		}
-		return 0
+	rank := func(r store.Run) int {
+		return slices.Index([]core.RunStatus{core.RunQueued, core.RunPaused}, r.Status)
 	}
 	slices.SortFunc(runs, func(a, b store.Run) int {
-		return cmp.Or(queued(a)-queued(b), b.QueuedAt.Compare(a.QueuedAt), cmp.Compare(b.ID, a.ID))
+		return cmp.Or(rank(a)-rank(b), b.QueuedAt.Compare(a.QueuedAt), cmp.Compare(b.ID, a.ID))
 	})
 	return runs, nil
 }

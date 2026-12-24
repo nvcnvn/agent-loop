@@ -1,9 +1,11 @@
 package runtime
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/nvcnvn/agent-loop/core"
 	"github.com/nvcnvn/agent-loop/store"
@@ -41,13 +43,17 @@ func (o *Orchestrator) checkOnActive(ctx context.Context, in StartRunInput) erro
 	return nil
 }
 
-// interrupt cancels the active runs of the session that came before run, which waits for its turn until they ended.
+// interrupt cancels the active runs of the session that run would wait for, so that its turn comes.
 func (o *Orchestrator) interrupt(ctx context.Context, run store.Run) {
 	ctx = context.WithoutCancel(ctx) // whoever started the run may not wait for this
 	runs, err := o.Store.ListRuns(ctx, run.TenantID, run.SessionID)
 	o.logErr(ctx, "interrupt the session's other runs", err, "run_id", run.ID)
+	if i := slices.IndexFunc(runs, func(r store.Run) bool { return r.ID == run.ID }); i >= 0 {
+		run = runs[i]
+	}
 	for _, r := range runs {
-		if !r.Active() || r.ID >= run.ID {
+		behind := r.Status == core.RunQueued && cmp.Or(r.QueuedAt.Compare(run.QueuedAt), cmp.Compare(r.ID, run.ID)) >= 0
+		if !r.Active() || behind || r.ID == run.ID {
 			continue
 		}
 		if err := o.Cancel(ctx, run.TenantID, r.ID, run.StartedBy, "interrupted by run "+string(run.ID)); !errors.Is(err, core.ErrConflict) {

@@ -210,6 +210,10 @@ func TestMemStoreCommits(t *testing.T) {
 	storetest.Commits(t, store.NewMemStore())
 }
 
+func TestMemStoreAnswers(t *testing.T) {
+	storetest.Answers(t, store.NewMemStore())
+}
+
 func TestMemStoreDocuments(t *testing.T) {
 	storetest.Documents(t, store.NewMemStore())
 }

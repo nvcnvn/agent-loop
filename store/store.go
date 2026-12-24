@@ -112,10 +112,12 @@ type Task struct {
 
 // MessageProjection is a chat-friendly projection of an event.
 type MessageProjection struct {
-	ID         string          `json:"message_id"`
-	SessionID  core.SessionID  `json:"session_id"`
-	RunID      core.RunID      `json:"run_id,omitempty"`
-	EventID    core.EventID    `json:"event_id,omitempty"`
+	ID        string         `json:"message_id"`
+	SessionID core.SessionID `json:"session_id"`
+	RunID     core.RunID     `json:"run_id,omitempty"`
+	EventID   core.EventID   `json:"event_id,omitempty"`
+	// For is the run a person's message starts, answers a question of, or is read by.
+	For        core.RunID      `json:"for_run_id,omitempty"`
 	Role       string          `json:"role"`
 	Visibility core.Visibility `json:"visibility"`
 	Content    string          `json:"content"`

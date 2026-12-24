@@ -163,10 +163,10 @@ func (s *Store) AddMessage(ctx context.Context, m store.MessageProjection) error
 
 func (s *Store) insertMessage(ctx context.Context, tx pgx.Tx, m store.MessageProjection) error {
 	_, err := tx.Exec(ctx, `
-		INSERT INTO messages (message_id, session_id, run_id, event_id, role, visibility, content, created_at)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
+		INSERT INTO messages (message_id, session_id, run_id, event_id, role, visibility, content, created_at, for_run_id)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,coalesce($8, now()),$9)`,
 		uuidOrNew(m.ID), string(m.SessionID), nullableUUID(string(m.RunID)), nullableUUID(string(m.EventID)),
-		m.Role, string(m.Visibility), s.Sealer.text("messages.content", cleanText(m.Content)), orNow(m.CreatedAt),
+		m.Role, string(m.Visibility), s.Sealer.text("messages.content", cleanText(m.Content)), nullableTime(m.CreatedAt), nullableUUID(string(m.For)),
 	)
 	return mapErr(err)
 }
@@ -176,7 +176,7 @@ func (s *Store) ListMessages(ctx context.Context, tenant core.TenantID, id core.
 		return nil, err
 	}
 	rows, err := s.pool.Query(ctx, `
-		SELECT message_id, session_id, run_id, event_id, role, visibility, content, created_at
+		SELECT message_id, session_id, run_id, event_id, role, visibility, content, created_at, coalesce(for_run_id::text, '')
 		FROM messages WHERE session_id=$1 ORDER BY created_at, message_id`, string(id))
 	if err != nil {
 		return nil, mapErr(err)
@@ -188,7 +188,7 @@ func (s *Store) ListMessages(ctx context.Context, tenant core.TenantID, id core.
 		var sid string
 		var rid, eid *string
 		var vis string
-		if err := rows.Scan(&m.ID, &sid, &rid, &eid, &m.Role, &vis, &m.Content, &m.CreatedAt); err != nil {
+		if err := rows.Scan(&m.ID, &sid, &rid, &eid, &m.Role, &vis, &m.Content, &m.CreatedAt, (*string)(&m.For)); err != nil {
 			return nil, err
 		}
 		if m.Content, err = s.Sealer.openText("messages.content", m.Content); err != nil {

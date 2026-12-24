@@ -262,8 +262,7 @@
               "answered_approval_id": {"$ref": "#/components/schemas/ID"},
               "told_run_id": {"$ref": "#/components/schemas/ID"},
               "run_id": {"$ref": "#/components/schemas/ID"},
-              "replayed": {"const": true},
-              "run_error": {"$ref": "#/components/schemas/Error", "description": "The run could not start once the message was stored."}
+              "replayed": {"const": true}
             }
           }}}},
           "400": {"$ref": "#/components/responses/ValidationError"},
@@ -757,6 +756,7 @@
           "session_id": {"$ref": "#/components/schemas/ID"},
           "run_id": {"type": "string"},
           "event_id": {"type": "string"},
+          "for_run_id": {"$ref": "#/components/schemas/ID", "description": "The run that a person's message starts, answers a question of, or is read by."},
           "role": {"type": "string"},
           "visibility": {"$ref": "#/components/schemas/Visibility"},
           "content": {"type": "string"},

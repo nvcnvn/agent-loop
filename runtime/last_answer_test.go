@@ -1,8 +1,12 @@
 package runtime_test
 
 import (
+	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/nvcnvn/agent-loop/core"
@@ -51,13 +55,13 @@ func TestAgentOutOfToolLoopsAnswersWithWhatItHas(t *testing.T) {
 			if res.Outputs["s"] != `{"found":2,"asked":1}` {
 				t.Fatalf("%+v", res)
 			}
-			events, _ := s.ListRunEvents(ctx, core.DefaultTenant, run, 0, 0)
-			for _, ev := range events {
-				if ev.Type == core.EvAgentMessage && strings.Contains(string(ev.Payload), `"partial":true`) {
-					return
+			tasks, _ := s.ListRunTasks(ctx, core.DefaultTenant, run)
+			events, _ := s.ListRunEvents(ctx, core.DefaultTenant, run, 0, 0, core.EvAgentMessage, core.EvTaskCompleted)
+			for _, stored := range []json.RawMessage{tasks[0].Output, events[0].Payload, events[1].Payload} {
+				if !strings.Contains(string(stored), `"partial":true`) {
+					t.Fatalf("%s does not say that the answer is partial", stored)
 				}
 			}
-			t.Fatal("no event says that the answer is partial")
 		})
 	}
 }
@@ -75,5 +79,61 @@ func TestAgentThatOnlyGaveWrongAnswersGetsNoFurtherCall(t *testing.T) {
 	run := startRun(ctx, t, s, o, workflow, core.Limits{})
 	if res, _ := o.Wait(ctx, core.DefaultTenant, run); calls != 2 || !strings.Contains(res.FailureReason, "exceeded MaxToolLoops") {
 		t.Fatalf("%d calls: %+v", calls, res)
+	}
+}
+
+func TestResumeAfterTheLastCallFailedGivesTheToolsBack(t *testing.T) {
+	ctx, cancel := waitCtx()
+	defer cancel()
+	s := store.NewMemStore()
+	var fixed atomic.Bool
+	var after []string
+	o := oneAgent(t, s, "o", nil, newEffects())
+	a := o.Agents["a"]
+	a.MaxToolLoops, a.Provider = 2, failingUntil{&fixed, func(req model.ChatRequest) model.ChatResponse {
+		if fixed.Load() {
+			after = append(after, turns(req))
+			return answer("done")
+		}
+		return callTools("lookup {}")
+	}}
+	o.Agents["a"] = a
+	run := startRun(ctx, t, s, o, oneStage("a"), core.Limits{})
+	if res, _ := o.Wait(ctx, core.DefaultTenant, run); res.Status != core.RunFailed {
+		t.Fatalf("%+v", res)
+	}
+	fixed.Store(true)
+	if err := o.Resume(ctx, core.DefaultTenant, run, core.DefaultPrincipal, core.Limits{}); err != nil {
+		t.Fatal(err)
+	}
+	if res, err := o.Wait(ctx, core.DefaultTenant, run); err != nil || len(after) != 1 || strings.Contains(after[0], "cannot call tools") {
+		t.Fatalf("asked %q: %+v %v", after, res, err)
+	}
+}
+
+// failingUntil fails calls without tools until it is fixed.
+type failingUntil struct {
+	fixed *atomic.Bool
+	replyFunc
+}
+
+func (f failingUntil) Chat(ctx context.Context, req model.ChatRequest) (model.ChatResponse, error) {
+	if len(req.Tools) == 0 && !f.fixed.Load() {
+		return model.ChatResponse{}, errors.New("no connection")
+	}
+	return f.replyFunc.Chat(ctx, req)
+}
+
+func TestLastAnswerMayNotCallTools(t *testing.T) {
+	ctx, cancel := waitCtx()
+	defer cancel()
+	s, e := store.NewMemStore(), newEffects()
+	o := oneAgent(t, s, "o", func(model.ChatRequest) model.ChatResponse { return callTools("lookup {}") }, e)
+	a := o.Agents["a"]
+	a.MaxToolLoops = 2
+	o.Agents["a"] = a
+	run := startRun(ctx, t, s, o, oneStage("a"), core.Limits{})
+	if res, _ := o.Wait(ctx, core.DefaultTenant, run); res.Status != core.RunFailed || res.Usage.ToolCalls != 2 {
+		t.Fatalf("%+v", res)
 	}
 }

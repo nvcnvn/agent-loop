@@ -3,6 +3,7 @@ package runtime_test
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -93,6 +94,26 @@ func TestResumeRaisesLimitsUpToTheServersMaximum(t *testing.T) {
 	}
 	if stored, _ := s.GetRun(ctx, core.DefaultTenant, run); stored.Limits.MaxModelCalls != 5 || stored.Limits.MaxDepth != 2 {
 		t.Fatalf("limits %+v", stored.Limits)
+	}
+	events, _ := s.ListRunEvents(ctx, core.DefaultTenant, run, 0, 0, core.EvRunStateChanged)
+	if !slices.ContainsFunc(events, func(ev core.Event) bool { return strings.Contains(string(ev.Payload), `"max_model_calls":5`) }) {
+		t.Fatal("no event says which limits the run went on with")
+	}
+}
+
+func TestTaskWithoutBudgetIsNotRetried(t *testing.T) {
+	ctx, cancel := waitCtx()
+	defer cancel()
+	s := store.NewMemStore()
+	o := orchestrator(s, toolsOf(t, nil, nil), runtime.Agent{Name: "a", Model: "m", Provider: always(answer("no json"))})
+	w := oneStage("a")
+	w.Stages[0].OutputSchema, w.Stages[0].Retry = []byte(`{"type":"object"}`), runtime.RetryPolicy{MaxAttempts: 3}
+	run := startRun(ctx, t, s, o, w, core.Limits{MaxModelCalls: 1})
+	if res, _ := o.Wait(ctx, core.DefaultTenant, run); res.Status != core.RunPaused {
+		t.Fatalf("%+v", res)
+	}
+	if tasks, _ := s.ListRunTasks(ctx, core.DefaultTenant, run); len(tasks) != 1 {
+		t.Fatalf("%d attempts", len(tasks))
 	}
 }
 

@@ -34,6 +34,7 @@ const els = {
   sessionHeading: document.querySelector("#session-heading"),
   agentSelect: document.querySelector("#agent-select"),
   cancelRun: document.querySelector("#cancel-run"),
+  resumeRun: document.querySelector("#resume-run"),
   agentStatus: document.querySelector("#agent-status"),
   agentStatusText: document.querySelector("#agent-status-text"),
   agentStatusMeta: document.querySelector("#agent-status-meta"),
@@ -191,6 +192,7 @@ async function selectSession(id) {
     state.pendingApprovals.clear();
     state.lastEventID = "";
     state.activeRunID = "";
+    els.resumeRun.hidden = true;
     closeStream();
     setStreamStatus("idle");
     renderSessions();
@@ -268,7 +270,6 @@ async function sendMessage(content) {
   }
   const data = await api(`/v1/sessions/${sid}/messages`, { method: "POST", body });
   await loadMessages();
-  if (data.run_error) throw new Error(data.run_error.message);
   if (!data.run_id) return;
 
   const id = data.run_id;
@@ -281,7 +282,8 @@ async function sendMessage(content) {
 
 function openStream(id, after = "") {
   closeStream();
-  state.lastEventID = after || state.lastEventID || "";
+  state.lastEventID = after;
+  els.resumeRun.hidden = true;
   setStreamStatus("live");
   const params = new URLSearchParams();
   if (state.lastEventID) params.set("after", state.lastEventID);
@@ -329,6 +331,12 @@ function handleSSEEvent(type, event) {
   const status = data?.payload?.status || data?.payload?.Status;
   if (type === "run_state_changed" && status) {
     setStreamStatus(status);
+  }
+  if (type === "run_state_changed" && status === "paused") {
+    setAgentStatus("Paused", data.payload.failure_reason || "waiting for a person to resume it");
+    els.resumeRun.hidden = false;
+    loadRuns().catch(showError);
+    closeStream();
   }
   if (type === "run_state_changed" && ["succeeded", "failed", "canceled", "timed_out"].includes(status)) {
     setStreamStatus(status);
@@ -410,8 +418,19 @@ function maybeAppendAssistantMessage(type, data) {
   renderMessages();
 }
 
+async function resumeRun() {
+  const id = state.activeRunID;
+  if (!id) return;
+  const spent = state.runs.find((run) => runID(run) === id)?.limits || {};
+  const budgets = ["max_model_calls", "max_tool_calls", "max_sub_agents", "max_prompt_tokens", "max_completion_tokens", "max_cost_units"];
+  const limits = Object.fromEntries(budgets.filter((name) => spent[name]).map((name) => [name, 2 * spent[name]]));
+  await api(`/v1/runs/${id}/resume`, { method: "POST", body: { limits } });
+  openStream(id, state.lastEventID);
+}
+
 async function cancelRun() {
   if (!state.activeRunID) return;
+  els.resumeRun.hidden = true;
   setAgentStatus("Canceling agent run", state.activeRunID.slice(0, 8));
   await api(`/v1/runs/${state.activeRunID}/cancel`, { method: "POST" });
   els.cancelRun.disabled = true;
@@ -449,6 +468,7 @@ function statusLabel(value) {
 
 function setAgentStatus(text, meta = "") {
   els.agentStatus.hidden = false;
+  els.agentStatus.classList.toggle("paused", text === "Paused");
   els.agentStatusText.textContent = text;
   els.agentStatusMeta.textContent = meta;
 }
@@ -701,6 +721,7 @@ function bindEvents() {
   });
   els.refreshSessions.addEventListener("click", () => loadSessions().catch(showError));
   els.refreshRuns.addEventListener("click", () => loadRuns().catch(showError));
+  els.resumeRun.addEventListener("click", () => resumeRun().catch(showError));
   els.cancelRun.addEventListener("click", () => cancelRun().catch(showError));
   els.clearLog.addEventListener("click", () => {
     state.requests = [];

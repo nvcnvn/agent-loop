@@ -2,6 +2,8 @@ package storetest
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"testing"
 	"time"
 
@@ -66,5 +68,57 @@ func Approvals(t *testing.T, s store.ApprovalStore, run, otherRun core.RunID) {
 				t.Fatalf("%s: got %v want %v", name, c.got, c.want)
 			}
 		}
+	}
+}
+
+// Answers checks that a change stores a message together with the approval it resolves, or neither.
+func Answers(t *testing.T, s store.Store) {
+	t.Helper()
+	ctx := context.Background()
+	sid, by := newSession(t, s), core.PrincipalID(core.NewID())
+	run, err := s.CreateRun(ctx, store.Run{TenantID: core.DefaultTenant, SessionID: sid, Status: core.RunQueued})
+	if err != nil {
+		t.Fatal(err)
+	}
+	claim, err := s.ClaimRun(ctx, core.DefaultTenant, run, "a", time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	asked := store.Approval{ID: core.ApprovalID(core.NewID()), TenantID: core.DefaultTenant, RunID: run}
+	if _, err := s.Commit(ctx, store.Change{
+		TenantID: core.DefaultTenant, RunID: run, Token: claim.Token, Approvals: []store.Approval{asked},
+		Run: store.RunUpdate{Release: true, WakeAt: store.Never},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	answer := func(tenant core.TenantID, text string) error {
+		_, err := s.Commit(ctx, store.Change{
+			TenantID: tenant,
+			Answer:   &store.Approval{ID: asked.ID, Status: "approved", ResolvedBy: by, Resolution: json.RawMessage(`{"message":"` + text + `"}`)},
+			Messages: []store.MessageProjection{{SessionID: sid, For: run, Role: "user", Visibility: core.VisibilityParticipant, Content: text}},
+		})
+		return err
+	}
+	if err := answer(core.TenantID(core.NewID()), "stranger"); !errors.Is(err, core.ErrNotFound) {
+		t.Fatalf("answer by another tenant: %v", err)
+	}
+	if c, err := s.NextRun(ctx, store.Worker{Owner: "b", Lease: time.Minute}); err == nil {
+		t.Fatalf("claimed %+v before the answer", c)
+	}
+	if err := answer(core.DefaultTenant, "red"); err != nil {
+		t.Fatal(err)
+	}
+	if err := answer(core.DefaultTenant, "blue"); !errors.Is(err, core.ErrConflict) {
+		t.Fatalf("second answer: %v", err)
+	}
+	messages, err := s.ListMessages(ctx, core.DefaultTenant, sid)
+	if err != nil || len(messages) != 1 || messages[0].Content != "red" || messages[0].For != run || messages[0].CreatedAt.IsZero() {
+		t.Fatalf("messages %+v %v", messages, err)
+	}
+	if a, err := s.GetApproval(ctx, core.DefaultTenant, asked.ID); err != nil || a.Status != "approved" || a.ResolvedBy != by || string(a.Resolution) != `{"message":"red"}` {
+		t.Fatalf("approval %+v %v", a, err)
+	}
+	if c, err := s.NextRun(ctx, store.Worker{Owner: "b", Lease: time.Minute}); err != nil || c.RunID != run {
+		t.Fatalf("the answer did not wake the run: %+v %v", c, err)
 	}
 }

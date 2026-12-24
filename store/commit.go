@@ -81,6 +81,9 @@ type Change struct {
 	Tasks     []Task
 	Messages  []MessageProjection
 	Approvals []Approval
+	// Answer resolves the open approval with this ID by its Status, ResolvedBy
+	// and Resolution; the change fails with core.ErrConflict when it is not open.
+	Answer    *Approval
 	Artifacts []Artifact
 	Events    []core.Event
 }

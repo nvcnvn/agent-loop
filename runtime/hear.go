@@ -5,10 +5,10 @@ import (
 	"encoding/json"
 	"fmt"
 	"slices"
+	"sync"
 
 	"github.com/nvcnvn/agent-loop/core"
 	"github.com/nvcnvn/agent-loop/model"
-	"github.com/nvcnvn/agent-loop/store"
 )
 
 // heard is what people wrote to a run while it was going, for one of its
@@ -16,15 +16,15 @@ import (
 type heard struct {
 	turns   []model.Message
 	through int64
+	next    string // in a re-execution, the conversation of the model call that comes next
 }
 
-// hear returns what people wrote to the run after sequence, for an agent whose conversation is messages.
-func (o *Orchestrator) hear(ctx context.Context, at scope, messages []model.Message, after int64) (heard, error) {
-	h := heard{through: after}
+// hear returns what people wrote to the run after h, for an agent whose conversation is messages.
+func (o *Orchestrator) hear(ctx context.Context, at scope, messages []model.Message, h heard) (heard, error) {
 	if o.replayWords != nil {
 		return o.replayWords.hear(messages, h), nil
 	}
-	events, err := o.Store.ListRunEvents(ctx, at.tenant, at.run, after, 0, core.EvHumanMessage)
+	events, err := o.Store.ListRunEvents(ctx, at.tenant, at.run, h.through, 0, core.EvHumanMessage)
 	if err != nil {
 		return h, fmt.Errorf("messages to the run: %w", err)
 	}
@@ -42,32 +42,32 @@ func (h *heard) add(ev core.Event) {
 
 // wordsReplay lets an agent of a re-execution read each message before the same model call as in the original run.
 type wordsReplay struct {
-	said  []core.Event    // the messages people wrote to the original
-	asked map[string]bool // the conversations its model calls were made with
+	said     []core.Event // the messages people wrote to the original
+	mu       sync.Mutex
+	answered map[string]int // how many of its model calls with a conversation got a reply, less those made again
 }
 
 func (r *wordsReplay) hear(messages []model.Message, h heard) heard {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if h.next == conversationKey(messages) {
+		return h
+	}
 	with := h
-	conversation := slices.Clone(messages)
-	for _, ev := range r.said {
-		if ev.Sequence <= h.through {
-			continue
+	for i := -1; i < len(r.said); i++ {
+		if i >= 0 {
+			if r.said[i].Sequence <= h.through {
+				continue
+			}
+			with.add(r.said[i])
 		}
-		with.add(ev)
-		if r.asked[string(mustJSON(append(conversation, with.turns...)))] {
+		if conversation := conversationKey(append(slices.Clone(messages), with.turns...)); r.answered[conversation] > 0 {
+			r.answered[conversation]--
+			with.next = conversation
 			return with
 		}
 	}
 	return h
 }
 
-// withoutWords drops the messages that people wrote to the run itself, which its agents hear as they come.
-func (o *Orchestrator) withoutWords(ctx context.Context, tenant core.TenantID, run core.RunID, messages []store.MessageProjection) ([]store.MessageProjection, error) {
-	events, err := o.Store.ListRunEvents(ctx, tenant, run, 0, 0, core.EvHumanMessage)
-	if err != nil {
-		return nil, err
-	}
-	return slices.DeleteFunc(messages, func(m store.MessageProjection) bool {
-		return slices.ContainsFunc(events, func(ev core.Event) bool { return ev.ID == m.EventID })
-	}), nil
-}
+func conversationKey(messages []model.Message) string { return string(mustJSON(messages)) }

@@ -10,14 +10,14 @@ import (
 const purgeBatch = 500
 
 // idleSessions selects sessions created before $1 with no event and no
-// session memory since $1, and no unfinished run.
+// session memory since $1, and no active run.
 const idleSessions = `
 	SELECT s.session_id::text FROM sessions s
 	WHERE s.created_at < $1
 	  AND NOT EXISTS (SELECT 1 FROM run_events e WHERE e.session_id = s.session_id AND e.recorded_at >= $1)
 	  AND NOT EXISTS (SELECT 1 FROM memories m WHERE m.scope = 'session' AND m.session_id = s.session_id AND m.created_at >= $1)
 	  AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.session_id = s.session_id
-	                  AND r.status NOT IN ('succeeded', 'failed', 'canceled', 'timed_out'))`
+	                  AND r.status NOT IN ('succeeded', 'failed', 'canceled', 'timed_out', 'paused'))`
 
 func (s *Store) PurgeSessions(ctx context.Context, idleSince time.Time) (int, error) {
 	total := 0

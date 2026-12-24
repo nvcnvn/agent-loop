@@ -1,6 +1,8 @@
 package runtime_test
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -35,12 +37,14 @@ func TestStartInABusySession(t *testing.T) {
 			o := oneAgent(t, s, "o", func(req model.ChatRequest) model.ChatResponse {
 				told := turns(req)
 				if strings.HasSuffix(told, "first") {
-					<-goOn
 					return answer("did first")
 				}
 				began <- struct{}{}
 				return answer(told)
 			}, e)
+			a := o.Agents["a"]
+			a.Provider = holdsFirst{goOn, a.Provider}
+			o.Agents["a"] = a
 			start := func(sid core.SessionID, prompt string, on runtime.OnActive) (core.RunID, error) {
 				w := oneStage("a")
 				w.Stages[0].Agents[0].Prompt = prompt
@@ -60,7 +64,9 @@ func TestStartInABusySession(t *testing.T) {
 			} else if len(began) > 0 {
 				t.Fatal("the second run began during the first")
 			}
-			close(goOn)
+			if tc.on != runtime.OnActiveInterrupt {
+				close(goOn)
+			}
 			if res, _ := o.Wait(ctx, core.DefaultTenant, first); res.Status != tc.first {
 				t.Fatalf("%+v", res)
 			}
@@ -78,6 +84,23 @@ func TestStartInABusySession(t *testing.T) {
 			}
 		})
 	}
+}
+
+// holdsFirst answers the prompt "first" only once goOn is closed.
+type holdsFirst struct {
+	goOn chan struct{}
+	model.Provider
+}
+
+func (h holdsFirst) Chat(ctx context.Context, req model.ChatRequest) (model.ChatResponse, error) {
+	if strings.HasSuffix(turns(req), "first") {
+		select {
+		case <-h.goOn:
+		case <-ctx.Done():
+			return model.ChatResponse{}, ctx.Err()
+		}
+	}
+	return h.Provider.Chat(ctx, req)
 }
 
 func TestMessageGoesToTheRunThatIsGoingNotToOneInTheQueue(t *testing.T) {
@@ -113,5 +136,47 @@ func TestUnknownOnActiveIsRefused(t *testing.T) {
 	}
 	if runs, _ := s.ListRuns(t.Context(), core.DefaultTenant, sid); len(runs) != 0 {
 		t.Fatalf("stored %+v", runs)
+	}
+}
+
+func TestInterruptCancelsWhateverItWaitsFor(t *testing.T) {
+	ctx, cancel := waitCtx()
+	defer cancel()
+	s := store.NewMemStore()
+	sid := newSession(t, s)
+	last := core.RunID("ffffffff-ffff-7fff-bfff-ffffffffffff")
+	workflow, err := json.Marshal(prompted("old"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for id, r := range map[core.RunID]store.Run{
+		core.RunID(core.NewID()): {Status: core.RunRunning, Owner: "gone", LeaseUntil: time.Now().Add(time.Hour)},
+		last:                     {Status: core.RunQueued},
+	} {
+		r.ID, r.TenantID, r.SessionID, r.Workflow, r.QueuedAt = id, core.DefaultTenant, sid, workflow, time.Now().Add(-time.Minute)
+		if _, err := s.CreateRun(ctx, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	asked, stop := context.WithCancel(ctx)
+	o := oneAgent(t, &hookStore{
+		Store: s,
+		next: func(context.Context) error {
+			stop() // whoever asks goes away
+			return core.ErrNotFound
+		},
+		tasks: func(ctx context.Context, _ core.RunID) error { return ctx.Err() },
+	}, "o", nil, newEffects())
+	m := wrote(sid, "stop that")
+	m.Run = &runtime.StartRunInput{Workflow: prompted("new"), OnActive: runtime.OnActiveInterrupt}
+	posted, err := o.PostMessage(asked, m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runs, _ := s.ListRuns(ctx, core.DefaultTenant, sid)
+	for _, r := range runs {
+		if stopped := r.CancelRequested || r.Status == core.RunCanceled; stopped == (r.ID == posted.RunID) {
+			t.Errorf("run %s is %s, canceling: %v", r.ID, r.Status, r.CancelRequested)
+		}
 	}
 }

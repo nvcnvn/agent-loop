@@ -63,28 +63,29 @@ the caller (`human_message_created`) and answers 201 `{"event"}`. If a run of th
 on an agent's question (`ask_human`, §4), the oldest such question (by creation time) takes the
 message as its answer, and the response adds `answered_run_id` and `answered_approval_id`.
 Otherwise the message goes to the session's unfinished run, and the response adds `told_run_id`. Of
-several it is the one started last, and one that is still queued only if no other is going. Every agent of that run, sub-agents and those of later stages included, reads
-it before its next model call, or, if it is about to finish, instead of finishing, and then has all
-its `max_tool_loops` again. A message never decides an approval: a run that waits for one reads the
-message once somebody decided. With no run going, or when none of its agents works anymore, the
-message is history for the next run. `"run_id"` names the run the message is for; one that is not in
+several it is the one started last: one that is still queued only if no other is going, and a paused
+one only if there is no other. Every agent of that run, sub-agents and those of later stages
+included, reads it before its next model call, or, if it is about to finish, instead of finishing,
+and then has all its `max_tool_loops` again. A message never decides an approval: a run that waits
+for one reads the message once somebody decided. A message stored in the moment the run ends comes
+too late for its answers. Every message is also history for the runs that begin after it. `"run_id"` names the run the message is for; one that is not in
 the session answers 404, and one that has ended 409.
 
 With `"run": {"workflow" | "template", "input", "limits", "idempotency_key"}` (or an
 `Idempotency-Key` header) the message instead starts a run in the session, as its input `message`
 (and, like every earlier message, in the history its agents see), and answers no question. The run
 is checked first: one that is invalid, or whose input already has `message`, answers 400 like
-`POST /v1/runs` and posts nothing. A key an earlier post already used answers 201 `{"run_id",
-"replayed": true}` and posts nothing again. Otherwise the response adds `run_id`; if the run could
-still not start once the message was stored (the queue is full), it answers 201 with `run_error`
-in the error shape (`code`, `message`, `retryable`).
+`POST /v1/runs`, and one the full queue has no room for 503. A key an earlier post already used
+answers 201 `{"run_id", "replayed": true}`. Otherwise the response adds `run_id`. The message is
+stored together with the run: when none starts, nothing is posted.
 
 A session that is busy: `on_active` of a run to start says what happens when another run of the
 session is unfinished and not paused. `parallel` (default) runs both at once, and neither sees what
 the other does. `enqueue` begins the new one when the others have ended, so that it sees their
 answers. `reject` answers 409, stores no message, and lets one of several starts at once through.
 `interrupt` cancels the others and then begins; the new run is queued before they are canceled, so a
-start that is refused stops nothing.
+start that is refused stops nothing. A run that has begun never waits again: a paused one that is
+resumed goes on beside whatever runs.
 
 Sessions: `POST /v1/sessions` takes `{"title", "project"}`; `project` is an optional label of at most
 200 bytes, trimmed, that sessions share to share project memory, and `GET /v1/sessions?project=`
@@ -276,7 +277,7 @@ nanoseconds, as in `limits`.
 | `retry` | `max_attempts`, counting the first, and `backoff` before the first retry, doubled for each later one. A failed agent task is retried unless the run was canceled, paused or hit its deadline, or the task exhausted a budget, was refused by policy (`policy_denied`), needed a capability its model lacks, or hit a loop. Each attempt is a task and counts as a sub-agent. |
 | `hand_back` | When the stage output matches the regexp `when`, the stage `to` (this stage or one it depends on, directly or not) and every stage depending on it run again, after running stages finish. One hand-back more than `max_times` (default 3) fails the run. |
 | `stop_when` | Regexp. When the stage output matches it, no further stage starts, and the run succeeds once running stages finish. |
-| `decide_on` | A value of the stage's JSON answer, such as `"verdict"`, that `hand_back.when` and `stop_when` are matched with instead of the whole output. `output_schema` must require it. Not for parallel stages. |
+| `decide_on` | A value of the stage's JSON answer, such as `"verdict"`, that `hand_back.when` and `stop_when` are matched with instead of the whole output. `output_schema` must be of type `object` and require it. Not for parallel stages. |
 | `output_schema` | JSON Schema every answer in the stage must satisfy. It is sent to the provider as the response schema. An answer that does not match goes back to the model with the validation error and counts toward the agent's `max_tool_loops`. |
 | `approve_start`, `approve_output` | Ask for approval before the stage starts, or for its output. Any decision other than `approved` fails the run. Approving the last stage's output approves the final output. |
 
@@ -298,7 +299,8 @@ send a workflow or policy.
 `StartRun` rejects an invalid workflow before creating a run (REST answers 400): a missing,
 duplicate or unknown stage, agent, kind, failure policy or image; a `quorum` that is missing, out of
 range or set without `failure_policy: quorum`; a dependency cycle; a hand-back to a stage
-the handing stage does not depend on; an invalid regexp or schema; a negative timeout or retry; an
+the handing stage does not depend on; a `decide_on` in a parallel stage, or that the `output_schema`
+does not require of an object; an invalid regexp or schema; a negative timeout or retry; an
 unknown side-effect level, negative budget or non-positive timeout in `tool_policy`; or input that
 does not match `input_schema`.
 
@@ -412,7 +414,7 @@ retried. Each retry records an internal `tool_call_retried` system event and cou
 run's tool calls and toward retry storms (§8); when the run has no tool calls left, the last error
 goes back to the model instead. A tool reports what a call cost in `tool.Result.CostUnits`, which
 `tool_call_completed` records as `cost_units` and which counts toward the run's cost budget: a cost
-that passes `max_cost_units` fails the run once the call is recorded. A failed call that fails its
+that passes `max_cost_units` pauses the run (§8) once the call is recorded. A failed call that fails its
 task records the error's code as `fatal`. MCP tools retry lost connections themselves (below).
 
 MCP servers are listed under `mcp_servers` in the `-config` file (§4):
@@ -508,7 +510,8 @@ Two kinds of replay use them:
   the recorded result, and a call whose error failed its task (`fatal`) fails the copy's alike.
   The copy ends like the original unless the runtime now builds different requests or treats the
   same responses differently; a request that was never recorded fails the copy with
-  `model.ErrNoFixture`, naming the request. A run recorded before requests were stored answers 422
+  `model.ErrNoFixture`, naming the request. So does usually the copy of a run that paused while other
+  agents worked: it does not stop at the same moment, and asks what was never answered. A run recorded before requests were stored answers 422
   (`runtime.ErrNotRecorded`); one that has not finished answers 409.
 
 Not yet stored: agent definition versions, budget reservations, and random seeds.

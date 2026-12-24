@@ -53,6 +53,11 @@ func (s *Store) Commit(ctx context.Context, c store.Change) ([]core.Event, error
 			return nil, err
 		}
 	}
+	if c.Answer != nil {
+		if err := s.resolve(ctx, tx, c.TenantID, *c.Answer); err != nil {
+			return nil, mapErr(err)
+		}
+	}
 	if err := s.insertArtifacts(ctx, tx, c.Artifacts); err != nil {
 		return nil, err
 	}

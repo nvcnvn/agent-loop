@@ -45,7 +45,7 @@ func (o *Orchestrator) Resume(ctx context.Context, tenant core.TenantID, runID c
 			completeEvent(&reopened)
 			change.Run.Status, change.Events = core.RunQueued, []core.Event{reopened}
 		}
-		err = o.enqueue(ctx, change)
+		_, err = o.enqueue(ctx, change)
 	}
 	if err != nil {
 		o.giveUp(ctx, claim)

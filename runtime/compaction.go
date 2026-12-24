@@ -57,16 +57,53 @@ const summaryPrompt = "Write an updated summary of the whole conversation for th
 	"Keep every fact, name, number, decision, preference and open question a later reply may need. " +
 	"Reply with only the summary."
 
-// sessionHistory returns what agents of the run see of its session: the
-// latest summary, then the messages written after it by humans and earlier
-// runs, at most MaxHistoryMessages of them. It first compacts the history
-// when Compaction says so.
-func (o *Orchestrator) sessionHistory(ctx context.Context, in StartRunInput, runID core.RunID) ([]model.Message, error) {
-	stored, err := o.Store.ListMessages(ctx, in.TenantID, in.SessionID)
+// messagesBefore returns the session's messages from before run first began,
+// each in its place: a message for a run comes when that run began, so that a
+// run which waited for its turn sees the requests before its own with their
+// answers, and not those behind it. The place never changes afterwards, which
+// snapshots rely on. Snapshots that run itself wrote come last.
+func (o *Orchestrator) messagesBefore(ctx context.Context, run store.Run) ([]store.MessageProjection, error) {
+	stored, err := o.Store.ListMessages(ctx, run.TenantID, run.SessionID)
 	if err != nil {
 		return nil, err
 	}
-	if stored, err = o.withoutWords(ctx, in.TenantID, runID, stored); err != nil {
+	runs, err := o.Store.ListRuns(ctx, run.TenantID, run.SessionID)
+	if err != nil {
+		return nil, err
+	}
+	begun := map[core.RunID]time.Time{}
+	for _, r := range runs {
+		if begun[r.ID] = r.StartedAt; r.StartedAt.IsZero() && r.Status.Terminal() {
+			begun[r.ID] = r.EndedAt
+		}
+	}
+	var before, own []store.MessageProjection
+	for _, m := range stored {
+		if at, known := begun[m.For]; known && (at.IsZero() || at.After(m.CreatedAt)) {
+			m.CreatedAt = at
+		}
+		switch {
+		case m.RunID == run.ID && m.Role == snapshotRole:
+			own = append(own, m)
+		case !m.CreatedAt.IsZero() && m.CreatedAt.Before(run.StartedAt):
+			before = append(before, m)
+		}
+	}
+	slices.SortStableFunc(before, func(a, b store.MessageProjection) int { return a.CreatedAt.Compare(b.CreatedAt) })
+	return append(before, own...), nil
+}
+
+// sessionHistory returns what agents of the run see of its session: the
+// latest summary, then the messages after it from before the run began, at
+// most MaxHistoryMessages of them. It first compacts the history when
+// Compaction says so.
+func (o *Orchestrator) sessionHistory(ctx context.Context, in StartRunInput, runID core.RunID) ([]model.Message, error) {
+	run, err := o.Store.GetRun(ctx, in.TenantID, runID)
+	if err != nil {
+		return nil, err
+	}
+	stored, err := o.messagesBefore(ctx, run)
+	if err != nil {
 		return nil, err
 	}
 	var last snapshot
@@ -79,9 +116,7 @@ func (o *Orchestrator) sessionHistory(ctx context.Context, in StartRunInput, run
 			}
 			continue
 		}
-		if m.RunID != runID {
-			tail = append(tail, m)
-		}
+		tail = append(tail, m)
 	}
 	if i := slices.IndexFunc(tail, func(m store.MessageProjection) bool { return m.ID == last.ThroughID }); last.ThroughID != "" && i >= 0 {
 		tail = tail[i+1:]

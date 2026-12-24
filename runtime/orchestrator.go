@@ -241,7 +241,8 @@ func (o *Orchestrator) StartRun(ctx context.Context, in StartRunInput) (core.Run
 	if err != nil || existing != "" {
 		return existing, err
 	}
-	return o.createRun(ctx, in)
+	id, _, err := o.createRun(ctx, in, store.Change{})
+	return id, err
 }
 
 // prepareRun fills in's defaults, workflow, agents and plan and checks them,
@@ -319,8 +320,9 @@ func (o *Orchestrator) startedBefore(ctx context.Context, in StartRunInput) (cor
 	return existing.ID, nil
 }
 
-// createRun stores a prepared run in the queue.
-func (o *Orchestrator) createRun(ctx context.Context, in StartRunInput) (core.RunID, error) {
+// createRun stores a prepared run in the queue, with change, and returns the
+// events stored: none when another start with its idempotency key came first.
+func (o *Orchestrator) createRun(ctx context.Context, in StartRunInput, change store.Change) (core.RunID, []core.Event, error) {
 	workflow, _ := json.Marshal(in.Workflow)
 	input, _ := json.Marshal(in.Input)
 	run := store.Run{
@@ -340,7 +342,11 @@ func (o *Orchestrator) createRun(ctx context.Context, in StartRunInput) (core.Ru
 	queued := stateEvent(in.scope(run.ID, ""), core.RunQueued, "started")
 	queued.ActorID, queued.ID = in.PrincipalID, core.EventID(core.NewID())
 	completeEvent(&queued)
-	change := store.Change{TenantID: in.TenantID, RunID: run.ID, Create: &run, WhenIdle: in.OnActive == OnActiveReject, Events: []core.Event{queued}}
+	change.TenantID, change.RunID, change.Create, change.WhenIdle = in.TenantID, run.ID, &run, in.OnActive == OnActiveReject
+	change.Events = append(change.Events, queued)
+	for i := range change.Messages {
+		change.Messages[i].For = run.ID
+	}
 	for name, img := range in.Images {
 		change.Artifacts = append(change.Artifacts, store.Artifact{
 			TenantID: in.TenantID, SessionID: in.SessionID, RunID: run.ID,
@@ -348,22 +354,21 @@ func (o *Orchestrator) createRun(ctx context.Context, in StartRunInput) (core.Ru
 		})
 	}
 	if o.replayTools != nil {
-		return run.ID, o.executeHere(ctx, change, in)
+		return run.ID, nil, o.executeHere(ctx, change, in)
 	}
-	err := o.enqueue(ctx, change)
+	events, err := o.enqueue(ctx, change)
 	if errors.Is(err, core.ErrConflict) {
-		// Another start with the same idempotency key came first.
 		if existing, ferr := o.startedBefore(ctx, in); existing != "" || ferr != nil {
-			return existing, ferr
+			return existing, nil, ferr
 		}
 	}
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	if in.OnActive == OnActiveInterrupt {
 		o.interrupt(ctx, run)
 	}
-	return run.ID, nil
+	return run.ID, events, nil
 }
 
 // executeHere stores a re-execution as held by this process, which alone has the recorded results, and executes it.
@@ -583,14 +588,7 @@ func (o *Orchestrator) execute(ctx context.Context, runID core.RunID, in StartRu
 	} else {
 		_ = o.commit(ctx, store.Change{RunID: runID, Run: store.RunUpdate{Status: core.RunRunning},
 			Events: []core.Event{stateEvent(in.scope(runID, ""), core.RunRunning, "")}})
-		history, err := o.sessionHistory(ctx, in, runID)
-		if err != nil {
-			finalStatus = core.RunFailed
-			failureReason = "session history: " + err.Error()
-			runErr = fmt.Errorf("session history: %w", err)
-		}
-		in.history = history
-		runnable = err == nil
+		runnable = true
 	}
 
 	stopIdleWatch := func() {}
@@ -602,7 +600,14 @@ func (o *Orchestrator) execute(ctx context.Context, runID core.RunID, in StartRu
 	}
 
 	if runnable {
-		err := o.runStages(ctx, runID, in, in.plan, stageOutputs)
+		history, err := o.sessionHistory(ctx, in, runID)
+		if err != nil {
+			err = fmt.Errorf("session history: %w", err)
+		} else {
+			withHistory := in
+			withHistory.history = history
+			err = o.runStages(ctx, runID, withHistory, in.plan, stageOutputs)
+		}
 		runErr = err
 		switch {
 		case err == nil:

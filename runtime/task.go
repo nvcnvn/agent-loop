@@ -318,6 +318,9 @@ func (o *Orchestrator) agentLoop(ctx context.Context, runID core.RunID, in Start
 		if reply != nil {
 			loops--
 		}
+		if loops < agent.MaxToolLoops {
+			messages = withoutAnswerNow(messages)
+		}
 	}
 
 	toolSpecs := []model.ToolSpec{}
@@ -407,15 +410,13 @@ func (o *Orchestrator) agentLoop(ctx context.Context, runID core.RunID, in Start
 	}
 
 	// hear adds what people wrote to the run meanwhile, after which the agent has all its tool loops again.
+	said := heard{through: read}
 	hear := func() (bool, error) {
-		h, err := o.hear(ctx, at, messages, read)
-		if err != nil || len(h.turns) == 0 {
+		h, err := o.hear(ctx, at, messages, heard{through: said.through, next: said.next})
+		if said = h; err != nil || len(h.turns) == 0 {
 			return false, err
 		}
-		if messages[len(messages)-1].Content == answerNow {
-			messages = messages[:len(messages)-1]
-		}
-		messages, read, loops = append(messages, h.turns...), h.through, 0
+		messages, read, loops = append(withoutAnswerNow(messages), h.turns...), h.through, 0
 		return true, nil
 	}
 	for ; loops <= agent.MaxToolLoops; loops++ {
@@ -494,6 +495,13 @@ func (o *Orchestrator) agentLoop(ctx context.Context, runID core.RunID, in Start
 		return content, o.completeTask(ctx, at, agent.Name, content, last)
 	}
 	return "", exceededLoops(agent)
+}
+
+func withoutAnswerNow(messages []model.Message) []model.Message {
+	if messages[len(messages)-1].Content == answerNow {
+		return messages[:len(messages)-1]
+	}
+	return messages
 }
 
 // answerNow asks an agent that used up its MaxToolLoops for what it has, in one more model call without tools.

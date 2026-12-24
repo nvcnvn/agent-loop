@@ -278,21 +278,32 @@ func (m *MemStore) GetApproval(_ context.Context, tenant core.TenantID, id core.
 func (m *MemStore) ResolveApproval(_ context.Context, tenant core.TenantID, id core.ApprovalID, status string, by core.PrincipalID, resolution json.RawMessage) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	e, ok := m.approvals[id]
+	a := Approval{ID: id, Status: status, ResolvedBy: by, Resolution: resolution}
+	if err := m.resolvable(tenant, a); err != nil {
+		return err
+	}
+	m.resolve(a)
+	return nil
+}
+
+func (m *MemStore) resolvable(tenant core.TenantID, a Approval) error {
+	e, ok := m.approvals[a.ID]
 	if !ok || e.approval.TenantID != tenant {
 		return core.ErrNotFound
 	}
 	expired := !e.approval.ExpiresAt.IsZero() && !time.Now().Before(e.approval.ExpiresAt)
-	if e.approval.Status != "requested" || (expired && status != "expired" && status != "canceled") {
+	if e.approval.Status != "requested" || (expired && a.Status != "expired" && a.Status != "canceled") {
 		return core.ErrConflict
 	}
-	e.approval.Status = status
-	e.approval.Resolution = resolution
-	e.approval.ResolvedBy = by
-	e.approval.ResolvedAt = time.Now().UTC()
+	return nil
+}
+
+func (m *MemStore) resolve(a Approval) {
+	e := m.approvals[a.ID]
+	e.approval.Status, e.approval.Resolution = a.Status, a.Resolution
+	e.approval.ResolvedBy, e.approval.ResolvedAt = a.ResolvedBy, time.Now().UTC()
 	close(e.done)
 	m.wake(e.approval.RunID)
-	return nil
 }
 
 func (m *MemStore) CancelRunApprovals(_ context.Context, tenant core.TenantID, run core.RunID) error {

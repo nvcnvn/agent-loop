@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -229,16 +231,6 @@ func TestMessageToANamedRun(t *testing.T) {
 	}
 }
 
-// overtaken answers each question itself just before somebody else does.
-type overtaken struct{ store.Store }
-
-func (s overtaken) ResolveApproval(ctx context.Context, tenant core.TenantID, id core.ApprovalID, status string, by core.PrincipalID, _ json.RawMessage) error {
-	if err := s.Store.ResolveApproval(ctx, tenant, id, status, by, json.RawMessage(`{"message":"red"}`)); err != nil {
-		return err
-	}
-	return core.ErrConflict
-}
-
 func TestAnswerThatComesTooLateIsStillHeard(t *testing.T) {
 	ctx, cancel := waitCtx()
 	defer cancel()
@@ -258,8 +250,13 @@ func TestAnswerThatComesTooLateIsStillHeard(t *testing.T) {
 	o.Agents["a"] = a
 	run := startRun(ctx, t, s, o, oneStage("a"), core.Limits{MaxModelCalls: 1000, MaxToolCalls: 1000})
 	questions(ctx, t, s, run, 1)
-	late := oneAgent(t, s, "late", nil, e)
-	late.Approvals = overtaken{s}
+	overtaken := &hookStore{Store: s, commit: func(_ context.Context, c store.Change) error {
+		if c.Answer != nil { // somebody else is just quicker
+			return s.ResolveApproval(ctx, core.DefaultTenant, c.Answer.ID, "approved", core.DefaultPrincipal, json.RawMessage(`{"message":"red"}`))
+		}
+		return nil
+	}}
+	late := oneAgent(t, overtaken, "late", nil, e)
 	posted, err := late.PostMessage(ctx, wrote(sessionOf(t, s, run), "no, blue"))
 	if err != nil || posted.Answered != "" || posted.Told != run {
 		t.Fatalf("%+v %v", posted, err)
@@ -317,4 +314,241 @@ func TestMessageDuringTheLastAnswerGivesTheToolsBack(t *testing.T) {
 			t.Fatalf("dying after %d writes: %+v", left, res)
 		}
 	}
+}
+
+func TestMessageGoesToTheWorkingRunNotToAPausedOne(t *testing.T) {
+	ctx, cancel := waitCtx()
+	defer cancel()
+	s, goOn := store.NewMemStore(), make(chan struct{})
+	o := oneAgent(t, s, "o", func(req model.ChatRequest) model.ChatResponse {
+		if strings.HasPrefix(turns(req), "work") {
+			<-goOn
+			return answer(turns(req))
+		}
+		return callTools("lookup {}")
+	}, newEffects())
+	sid := newSession(t, s)
+	working, err := o.StartRun(ctx, runtime.StartRunInput{SessionID: sid, Workflow: prompted("work")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	paused, _ := o.StartRun(ctx, runtime.StartRunInput{SessionID: sid, Workflow: prompted("other"), Limits: core.Limits{MaxModelCalls: 1}})
+	if res, _ := o.Wait(ctx, core.DefaultTenant, paused); res.Status != core.RunPaused {
+		t.Fatalf("%+v", res)
+	}
+	posted, err := o.PostMessage(ctx, wrote(sid, "stop"))
+	close(goOn)
+	if res, _ := o.Wait(ctx, core.DefaultTenant, working); err != nil || posted.Told != working || !strings.HasSuffix(res.Outputs["s"], "stop") {
+		t.Fatalf("told %s, want %s: %+v %v", posted.Told, working, res, err)
+	}
+	if posted, err := o.PostMessage(ctx, wrote(sid, "go on")); err != nil || posted.Told != paused {
+		t.Fatalf("told %s, want %s: %v", posted.Told, paused, err)
+	}
+}
+
+func reExecutedAlike(ctx context.Context, t *testing.T, o *runtime.Orchestrator, run core.RunID) {
+	t.Helper()
+	res, err := o.Wait(ctx, core.DefaultTenant, run)
+	if err != nil {
+		t.Fatalf("%+v %v", res, err)
+	}
+	again, err := o.ReExecute(ctx, core.DefaultTenant, run, core.DefaultPrincipal)
+	if err != nil || !reflect.DeepEqual(again.Outputs, res.Outputs) {
+		t.Fatalf("again: %+v %v\nfirst: %+v", again, err, res)
+	}
+}
+
+func TestReExecutionOfTheSamePromptBeforeAndAfterAMessage(t *testing.T) {
+	ctx, cancel := waitCtx()
+	defer cancel()
+	s := store.NewMemStore()
+	sid := newSession(t, s)
+	var o *runtime.Orchestrator
+	var once sync.Once
+	o = oneAgent(t, s, "o", func(req model.ChatRequest) model.ChatResponse {
+		told := turns(req)
+		blue := strings.Contains(told, "in blue")
+		switch {
+		case strings.HasPrefix(told, "write") && blue:
+			return answer("blue text")
+		case strings.HasPrefix(told, "write"):
+			return answer("plain")
+		case strings.Contains(told, "review: plain"):
+			once.Do(func() { _, _ = o.PostMessage(ctx, wrote(sid, "in blue")) })
+			if blue {
+				return answer("REJECTED")
+			}
+		}
+		return answer("fine")
+	}, newEffects())
+	w := prompted("write")
+	w.Stages = append(w.Stages, runtime.Stage{Name: "r", Agents: []runtime.AgentStep{{Name: "a", Prompt: "review: {{stage.s}}"}}, HandBack: &runtime.HandBack{When: "REJECTED", To: "s"}})
+	run, err := o.StartRun(ctx, runtime.StartRunInput{SessionID: sid, Workflow: w})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res, err := o.Wait(ctx, core.DefaultTenant, run); err != nil || res.Outputs["s"] != "blue text" {
+		t.Fatalf("%+v %v", res, err)
+	}
+	reExecutedAlike(ctx, t, o, run)
+}
+
+func TestReExecutionOfTwinsWithAMessageBetweenThem(t *testing.T) {
+	ctx, cancel := waitCtx()
+	defer cancel()
+	s := store.NewMemStore()
+	sid := newSession(t, s)
+	var o *runtime.Orchestrator
+	o = oneAgent(t, s, "o", func(req model.ChatRequest) model.ChatResponse {
+		switch told := turns(req); {
+		case strings.Contains(told, "in blue"):
+			return answer("[" + told + "]")
+		case len(toolAnswers(req)) == 0:
+			return callTools("lookup {}")
+		}
+		_, _ = o.PostMessage(ctx, wrote(sid, "in blue"))
+		return answer("plain")
+	}, newEffects())
+	w := prompted("vote")
+	w.Stages[0].Kind, w.Stages[0].Agents = runtime.StageParallel, []runtime.AgentStep{{Name: "a", Prompt: "vote"}, {Name: "a", Prompt: "vote"}}
+	run, err := o.StartRun(ctx, runtime.StartRunInput{SessionID: sid, Workflow: w, Limits: core.Limits{MaxConcurrent: 1}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := o.Wait(ctx, core.DefaultTenant, run)
+	if err != nil {
+		t.Fatalf("%+v %v", res, err)
+	}
+	// Which twin runs first is up to the scheduler.
+	if again, err := o.ReExecute(ctx, core.DefaultTenant, run, core.DefaultPrincipal); err != nil || len(again.Outputs["s"]) != len(res.Outputs["s"]) {
+		t.Fatalf("again: %+v %v\nfirst: %+v", again, err, res)
+	}
+}
+
+func TestReExecutionWhenACallWasCutOffBetweenTwoMessages(t *testing.T) {
+	ctx, cancel := waitCtx()
+	defer cancel()
+	s := store.NewMemStore()
+	sid := newSession(t, s)
+	dying := &dyingStore{Store: s, left: 1 << 30}
+	var poster *runtime.Orchestrator
+	calls := 0
+	reply := replyFunc(func(req model.ChatRequest) model.ChatResponse {
+		if calls++; calls > 2 {
+			return answer(turns(req))
+		}
+		if _, err := poster.PostMessage(ctx, wrote(sid, fmt.Sprint("message ", calls))); err != nil {
+			t.Error(err)
+		}
+		if calls == 2 { // the process dies during this call
+			dying.mu.Lock()
+			dying.left = 0
+			dying.mu.Unlock()
+		}
+		return callTools("lookup {}")
+	})
+	poster = oneAgent(t, s, "poster", reply, newEffects())
+	first := oneAgent(t, dying, "first", reply, newEffects())
+	run, err := first.StartRun(ctx, runtime.StartRunInput{SessionID: sid, Workflow: prompted("do")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	parked(ctx, t, first)
+	takeOver(ctx, t, poster, run)
+	reExecutedAlike(ctx, t, poster, run)
+}
+
+func TestMessageGoesToAQueuedRunRatherThanAPausedOne(t *testing.T) {
+	s := store.NewMemStore()
+	sid := newSession(t, s)
+	at := time.Now().Add(-time.Minute)
+	var runs []core.RunID
+	for i, status := range []core.RunStatus{core.RunQueued, core.RunPaused} {
+		id, err := s.CreateRun(t.Context(), store.Run{TenantID: core.DefaultTenant, SessionID: sid, Status: status, QueuedAt: at.Add(time.Duration(i) * time.Second)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		runs = append(runs, id)
+	}
+	o := oneAgent(t, s, "o", nil, newEffects())
+	if posted, err := o.PostMessage(t.Context(), wrote(sid, "hi")); err != nil || posted.Told != runs[0] {
+		t.Fatalf("%+v %v", posted, err)
+	}
+}
+
+func TestMessageToARunThatEndsMeanwhileStaysInTheSession(t *testing.T) {
+	s := store.NewMemStore()
+	sid := newSession(t, s)
+	run, err := s.CreateRun(t.Context(), store.Run{TenantID: core.DefaultTenant, SessionID: sid, Status: core.RunPaused})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ends := &hookStore{Store: s, commit: func(ctx context.Context, c store.Change) error {
+		_, err := s.Commit(ctx, store.Change{TenantID: core.DefaultTenant, RunID: run, Run: store.RunUpdate{Status: core.RunCanceled}})
+		return err
+	}}
+	posted, err := oneAgent(t, ends, "o", nil, newEffects()).PostMessage(t.Context(), wrote(sid, "hi"))
+	if err != nil || posted.Told != "" || posted.Event.RunID != "" {
+		t.Fatalf("%+v %v", posted, err)
+	}
+	if messages, _ := s.ListMessages(t.Context(), core.DefaultTenant, sid); len(messages) != 1 || messages[0].For != "" {
+		t.Fatalf("%+v", messages)
+	}
+}
+
+func TestReExecutionOfMessagesDuringTheLastCalls(t *testing.T) {
+	ctx, cancel := waitCtx()
+	defer cancel()
+	s := store.NewMemStore()
+	sid := newSession(t, s)
+	var o *runtime.Orchestrator
+	said := 0
+	o = oneAgent(t, s, "o", func(req model.ChatRequest) model.ChatResponse {
+		if said++; said <= 3 {
+			_, _ = o.PostMessage(ctx, wrote(sid, fmt.Sprint("message ", said)))
+		}
+		return answer(fmt.Sprint(len(req.Messages)))
+	}, newEffects())
+	run, err := o.StartRun(ctx, runtime.StartRunInput{SessionID: sid, Workflow: prompted("do")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reExecutedAlike(ctx, t, o, run)
+}
+
+func TestReExecutionOfTwinsThatHearDifferentMessages(t *testing.T) {
+	ctx, cancel := waitCtx()
+	defer cancel()
+	s := store.NewMemStore()
+	sid := newSession(t, s)
+	var o *runtime.Orchestrator
+	var began sync.WaitGroup
+	began.Add(2)
+	turn := make(chan int, 1)
+	turn <- 1
+	firstDone := make(chan struct{})
+	o = oneAgent(t, s, "o", func(req model.ChatRequest) model.ChatResponse {
+		if strings.Contains(turns(req), "message") {
+			if !strings.Contains(turns(req), "message 2") {
+				defer close(firstDone)
+			}
+			return answer("heard")
+		}
+		began.Done()
+		began.Wait()
+		n := <-turn
+		turn <- n + 1
+		if n == 2 {
+			<-firstDone
+		}
+		_, _ = o.PostMessage(ctx, wrote(sid, fmt.Sprint("message ", n)))
+		return answer("a first answer")
+	}, newEffects())
+	w := prompted("vote")
+	w.Stages[0].Kind, w.Stages[0].Agents = runtime.StageParallel, []runtime.AgentStep{{Name: "a", Prompt: "vote"}, {Name: "a", Prompt: "vote"}}
+	run, err := o.StartRun(ctx, runtime.StartRunInput{SessionID: sid, Workflow: w})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reExecutedAlike(ctx, t, o, run)
 }

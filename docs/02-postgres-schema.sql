@@ -285,6 +285,7 @@ CREATE TABLE messages (
     session_id uuid NOT NULL REFERENCES sessions(session_id),
     run_id uuid REFERENCES runs(run_id),
     event_id uuid NOT NULL REFERENCES run_events(event_id),
+    for_run_id uuid,                -- the run a person's message starts, answers a question of, or is read by
     role text NOT NULL,
     visibility event_visibility NOT NULL DEFAULT 'participant',
     content jsonb NOT NULL,

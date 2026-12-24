@@ -77,29 +77,33 @@ func (s *Store) GetApproval(ctx context.Context, tenant core.TenantID, id core.A
 
 func (s *Store) ResolveApproval(ctx context.Context, tenant core.TenantID, id core.ApprovalID, status string, by core.PrincipalID, resolution json.RawMessage) error {
 	return mapErr(pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
-		var run *string
-		err := tx.QueryRow(ctx, `
-			UPDATE approvals SET status=$3, resolution=$4, resolved_at=now(), resolved_by=$5
-			WHERE approval_id=$1 AND tenant_id=$2 AND status='requested'
-			  AND ($3 IN ('expired', 'canceled') OR expires_at IS NULL OR expires_at > now())
-			RETURNING run_id`,
-			string(id), string(tenant), status, nullableJSON(s.Sealer.json("approvals.resolution", resolution)), nullableUUID(string(by)),
-		).Scan(&run)
-		if errors.Is(err, pgx.ErrNoRows) { // not found, already resolved, or expired
-			var exists bool
-			if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT FROM approvals WHERE approval_id=$1 AND tenant_id=$2)`, string(id), string(tenant)).Scan(&exists); err != nil || !exists {
-				return cmp.Or(err, core.ErrNotFound)
-			}
-			return core.ErrConflict
-		}
-		if err != nil {
-			return err
-		}
-		if _, err := tx.Exec(ctx, `SELECT pg_notify('`+approvalsChannel+`', $1)`, string(id)); err != nil || run == nil {
-			return err
-		}
-		return wakeRun(ctx, tx, *run)
+		return s.resolve(ctx, tx, tenant, store.Approval{ID: id, Status: status, ResolvedBy: by, Resolution: resolution})
 	}))
+}
+
+func (s *Store) resolve(ctx context.Context, tx pgx.Tx, tenant core.TenantID, a store.Approval) error {
+	var run *string
+	err := tx.QueryRow(ctx, `
+		UPDATE approvals SET status=$3, resolution=$4, resolved_at=now(), resolved_by=$5
+		WHERE approval_id=$1 AND tenant_id=$2 AND status='requested'
+		  AND ($3 IN ('expired', 'canceled') OR expires_at IS NULL OR expires_at > now())
+		RETURNING run_id`,
+		string(a.ID), string(tenant), a.Status, nullableJSON(s.Sealer.json("approvals.resolution", a.Resolution)), nullableUUID(string(a.ResolvedBy)),
+	).Scan(&run)
+	if errors.Is(err, pgx.ErrNoRows) { // not found, already resolved, or expired
+		var exists bool
+		if err := tx.QueryRow(ctx, `SELECT EXISTS (SELECT FROM approvals WHERE approval_id=$1 AND tenant_id=$2)`, string(a.ID), string(tenant)).Scan(&exists); err != nil || !exists {
+			return cmp.Or(err, core.ErrNotFound)
+		}
+		return core.ErrConflict
+	}
+	if err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `SELECT pg_notify('`+approvalsChannel+`', $1)`, string(a.ID)); err != nil || run == nil {
+		return err
+	}
+	return wakeRun(ctx, tx, *run)
 }
 
 func (s *Store) CancelRunApprovals(ctx context.Context, tenant core.TenantID, run core.RunID) error {

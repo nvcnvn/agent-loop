@@ -11,7 +11,7 @@ import (
 )
 
 // Retention checks a store purges idle sessions with everything in them, but
-// not sessions with recent activity or an unfinished run, and old memories.
+// not sessions with recent activity or an active run, and old memories.
 func Retention(t *testing.T, s store.Store) {
 	t.Helper()
 	ctx := context.Background()
@@ -54,6 +54,7 @@ func Retention(t *testing.T, s store.Store) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	paused, _ := session(core.RunPaused)
 	time.Sleep(20 * time.Millisecond)
 	cutoff := time.Now()
 	time.Sleep(20 * time.Millisecond)
@@ -62,8 +63,11 @@ func Retention(t *testing.T, s store.Store) {
 		t.Fatal(err)
 	}
 
-	if n, err := s.PurgeSessions(ctx, cutoff); err != nil || n != 2 {
-		t.Fatalf("purged %d sessions, err=%v; want the idle and the empty one", n, err)
+	if n, err := s.PurgeSessions(ctx, cutoff); err != nil || n != 3 {
+		t.Fatalf("purged %d sessions, err=%v; want the idle, the paused and the empty one", n, err)
+	}
+	if _, err := s.GetSession(ctx, core.DefaultTenant, paused); !errors.Is(err, core.ErrNotFound) {
+		t.Fatalf("idle session with a paused run: %v", err)
 	}
 	if _, err := s.GetSession(ctx, core.DefaultTenant, empty); !errors.Is(err, core.ErrNotFound) {
 		t.Fatalf("empty idle session: %v", err)

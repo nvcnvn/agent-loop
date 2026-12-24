@@ -218,11 +218,14 @@ func compileWorkflow(wf Workflow, agents map[string]Agent) (*plan, error) {
 			}
 		}
 		if s.DecideOn != "" {
-			var schema struct{ Required []string }
+			var schema struct {
+				Type     string
+				Required []string
+			}
 			_ = json.Unmarshal(s.OutputSchema, &schema)
 			switch {
-			case !slices.Contains(schema.Required, s.DecideOn):
-				return nil, bad("decide_on %q must be listed in the \"required\" of its output_schema", s.DecideOn)
+			case schema.Type != "object" || !slices.Contains(schema.Required, s.DecideOn):
+				return nil, bad("decide_on %q needs an output_schema of type object that lists it in \"required\"", s.DecideOn)
 			case s.Kind == StageParallel:
 				return nil, bad("decide_on needs one answer, and a parallel stage has several")
 			case s.HandBack == nil && s.StopWhen == "":
@@ -470,16 +473,16 @@ func (o *Orchestrator) runStages(ctx context.Context, runID core.RunID, in Start
 }
 
 // decision returns what hand_back.when and stop_when are matched with: the
-// output, or the text of its DecideOn value, which for anything but a string is its JSON.
+// output, or its DecideOn value: a string as it is, anything else as JSON.
 func (s Stage) decision(out string) string {
 	if s.DecideOn == "" {
 		return out
 	}
 	var fields map[string]json.RawMessage
 	_ = json.Unmarshal([]byte(out), &fields)
-	var text string
-	if json.Unmarshal(fields[s.DecideOn], &text) == nil {
-		return text
+	var text *string
+	if json.Unmarshal(fields[s.DecideOn], &text) == nil && text != nil {
+		return *text
 	}
 	return string(fields[s.DecideOn])
 }

@@ -37,40 +37,40 @@ func (o *Orchestrator) claiming(ctx context.Context) (release func(), err error)
 
 // enqueue stores change, which adds a run to the queue, and claims what this
 // process has room for. With no room and a full queue it returns core.ErrOverloaded.
-func (o *Orchestrator) enqueue(ctx context.Context, change store.Change) error {
-	if err := o.addToQueue(ctx, change); err != nil {
-		return err
+func (o *Orchestrator) enqueue(ctx context.Context, change store.Change) ([]core.Event, error) {
+	events, err := o.addToQueue(ctx, change)
+	if err != nil {
+		return nil, err
 	}
 	select {
 	case <-o.claimMore():
 	case <-ctx.Done(): // the run is stored, so whoever claims it, it is started
 	}
-	return nil
+	return events, nil
 }
 
-func (o *Orchestrator) addToQueue(ctx context.Context, change store.Change) error {
+func (o *Orchestrator) addToQueue(ctx context.Context, change store.Change) ([]core.Event, error) {
 	release, err := o.claiming(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer release()
 	o.mu.Lock()
 	closing, room := o.closing, o.MaxQueuedRuns+o.MaxActiveRuns-o.inflight
 	o.mu.Unlock()
 	if closing {
-		return fmt.Errorf("%w: shutting down", core.ErrOverloaded)
+		return nil, fmt.Errorf("%w: shutting down", core.ErrOverloaded)
 	}
 	if o.MaxActiveRuns > 0 {
 		waiting, err := o.Store.WaitingRuns(ctx)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		if waiting >= room {
-			return fmt.Errorf("%w: %d runs queued", core.ErrOverloaded, waiting)
+			return nil, fmt.Errorf("%w: %d runs queued", core.ErrOverloaded, waiting)
 		}
 	}
-	_, err = o.Store.Commit(ctx, change)
-	return err
+	return o.Store.Commit(ctx, change)
 }
 
 // claimed is a run this process claimed from the queue.

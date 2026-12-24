@@ -148,7 +148,7 @@ func (s *Server) postMessage(w http.ResponseWriter, r *http.Request) {
 		writeNotFound(w)
 		return
 	}
-	if err != nil && posted.Event.ID == "" {
+	if err != nil {
 		writeRunErr(w, err)
 		return
 	}
@@ -165,10 +165,6 @@ func (s *Server) postMessage(w http.ResponseWriter, r *http.Request) {
 	if posted.Replayed {
 		delete(resp, "event")
 		resp["replayed"] = true
-	}
-	if err != nil {
-		status, code := runErrStatus(err)
-		resp["run_error"] = errorResp{Code: code, Message: err.Error(), Retryable: status == http.StatusServiceUnavailable}
 	}
 	writeJSON(w, http.StatusCreated, resp)
 }

@@ -185,6 +185,23 @@ func Queue(t *testing.T, open func() store.Store) {
 		q.next(b, third)
 	})
 
+	test("turns by the time queued", func(q queue) {
+		q.add(core.DefaultTenant, "", core.RunSucceeded)
+		low, high := core.RunID(core.NewID()), core.RunID(core.NewID())
+		at := time.Now().Add(-time.Minute)
+		for _, r := range []store.Run{{ID: low, QueuedAt: at.Add(time.Second)}, {ID: high, QueuedAt: at}} {
+			r.TenantID, r.SessionID, r.Status, r.InTurn = core.DefaultTenant, q.sessions[core.DefaultTenant], core.RunQueued, true
+			if _, err := q.CreateRun(ctx, r); err != nil {
+				q.Fatal(err)
+			}
+		}
+		claim := q.next(store.Worker{Owner: "a"}, high)[0]
+		if err := q.release(claim, store.RunUpdate{Status: core.RunSucceeded}); err != nil {
+			q.Fatal(err)
+		}
+		q.next(store.Worker{Owner: "a"}, low)
+	})
+
 	test("only when idle", func(q queue) {
 		q.add(core.DefaultTenant, "", core.RunPaused)
 		start := func() (core.RunID, error) {

@@ -700,6 +700,10 @@ func TestPg_Commits(t *testing.T) {
 	storetest.Commits(t, freshStore(t))
 }
 
+func TestAnswersInPostgres(t *testing.T) {
+	storetest.Answers(t, freshStore(t))
+}
+
 func TestPg_Documents(t *testing.T) {
 	storetest.Documents(t, freshStore(t))
 }
