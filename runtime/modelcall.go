@@ -47,7 +47,12 @@ func (o *Orchestrator) modelCall(ctx context.Context, at scope, agent Agent, pur
 		attribute.String("gen_ai.operation.name", "chat"),
 		attribute.String("gen_ai.request.model", agent.Model),
 		attribute.String("agentloop.step_id", string(at.step)))
-	resp, err := o.chat(cctx, agent, req, Delta{RunID: at.run, TaskID: at.task, StepID: at.step, Agent: agent.Name})
+	var resp model.ChatResponse
+	if o.replay != nil {
+		resp, err = o.replay.chat(cctx, at.task, purpose, req)
+	} else {
+		resp, err = o.chat(cctx, agent, req, Delta{RunID: at.run, TaskID: at.task, StepID: at.step, Agent: agent.Name})
+	}
 	span.SetAttributes(
 		attribute.Int64("gen_ai.usage.input_tokens", resp.Usage.PromptTokens),
 		attribute.Int64("gen_ai.usage.output_tokens", resp.Usage.CompletionTokens),
@@ -82,11 +87,6 @@ func withoutRaw(r model.ChatResponse) model.ChatResponse {
 
 // chat streams the reply to delta subscribers when the provider can stream.
 func (o *Orchestrator) chat(ctx context.Context, agent Agent, req model.ChatRequest, d Delta) (model.ChatResponse, error) {
-	if o.replayModels != nil {
-		if r := o.replayModels[agent.Name]; r != nil {
-			return r.Chat(ctx, req)
-		}
-	}
 	s, ok := agent.Provider.(model.Streamer)
 	if !ok {
 		return agent.Provider.Chat(ctx, req)

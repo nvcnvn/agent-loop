@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 
 	"github.com/nvcnvn/agent-loop/core"
@@ -38,12 +39,12 @@ func (o *Orchestrator) ReExecute(ctx context.Context, tenant core.TenantID, runI
 	if err != nil {
 		return Result{}, err
 	}
-	models, tools, words, err := recordedOutputs(events)
+	recorded, err := recordedOutputs(events)
 	if err != nil {
 		return Result{}, err
 	}
 
-	in := StartRunInput{TenantID: tenant, PrincipalID: by, Limits: run.Limits, parent: runID, heard: words.said}
+	in := StartRunInput{TenantID: tenant, PrincipalID: by, Limits: run.Limits, parent: runID}
 	if err := json.Unmarshal(run.Workflow, &in.Workflow); err != nil {
 		return Result{}, fmt.Errorf("stored workflow: %w", err)
 	}
@@ -68,11 +69,10 @@ func (o *Orchestrator) ReExecute(ctx context.Context, tenant core.TenantID, runI
 		return Result{}, err
 	}
 
-	c, err := o.replayOrchestrator(models, tools)
+	c, err := o.replayOrchestrator(recorded)
 	if err != nil {
 		return Result{}, err
 	}
-	c.replayWords = words
 	copyID, err := c.StartRun(ctx, in)
 	if err != nil {
 		return Result{}, err
@@ -80,86 +80,188 @@ func (o *Orchestrator) ReExecute(ctx context.Context, tenant core.TenantID, runI
 	return c.Wait(ctx, tenant, copyID)
 }
 
-// recordedOutputs collects the run's model exchanges per agent, its tool results and the messages it got.
-func recordedOutputs(events []core.Event) (map[string]*model.Replayer, *toolReplay, *wordsReplay, error) {
-	words := &wordsReplay{answered: map[string]int{}}
-	type request struct {
-		agent string
-		model.ChatRequest
+// replay answers the model calls, tool calls and questions of a re-execution
+// with what the original run recorded. Each task of the copy follows one of
+// the original, so that agents which ask the same get what each got.
+type replay struct {
+	mu        sync.Mutex
+	unread    map[string][]*taskReplay    // the original's tasks nobody follows yet, per replayKey, oldest first
+	following map[core.TaskID]*taskReplay // per task of the copy; "" is the run's own
+}
+
+// taskReplay is what a task of the original recorded.
+type taskReplay struct {
+	id        core.TaskID
+	place     string // see taskSpec
+	exchanges []model.Exchange
+	models    *model.Replayer         // of exchanges
+	results   map[string][]toolResult // of its tool calls, per toolKey, in recorded order
+	asked     [][]model.Message       // the conversations of its agent's turns that the copy has not reached, oldest first
+}
+
+func replayKey(parent core.TaskID, stage, agent, prompt string) string {
+	return string(parent) + "\x00" + taskKey(stage, agent, prompt)
+}
+
+// recordedOutputs collects what the events say of the run's tasks and tool calls.
+func recordedOutputs(events []core.Event) (*replay, error) {
+	run := &taskReplay{results: map[string][]toolResult{}}
+	r := &replay{unread: map[string][]*taskReplay{}, following: map[core.TaskID]*taskReplay{"": run}}
+	tasks := map[core.TaskID]*taskReplay{"": run}
+	keys := map[core.TaskID]string{}
+	order := []core.TaskID{""}
+	type call struct {
+		task    *taskReplay
+		request model.ChatRequest
+		turn    bool
 	}
-	requests := map[core.StepID]request{}
-	inputs := map[core.StepID]string{}
+	open := map[core.TaskID]core.StepID{} // each task's last turn, until it is answered
+	calls := map[core.StepID]call{}
+	type toolCall struct {
+		step core.StepID
+		task core.TaskID
+		key  string
+	}
+	var toolCalls []toolCall
 	results := map[core.StepID]toolResult{}
-	var steps []core.StepID // in the order they got a result
-	exchanges := map[string][]model.Exchange{}
 	for _, ev := range events {
 		switch ev.Type {
-		case core.EvHumanMessage:
-			words.said = append(words.said, ev)
+		case core.EvTaskSpawned:
+			var p struct {
+				Agent, Stage, Prompt, Place string
+				Parent                      core.TaskID `json:"parent_task_id"`
+			}
+			if err := json.Unmarshal(ev.Payload, &p); err != nil {
+				return nil, fmt.Errorf("task %s: %w", ev.TaskID, err)
+			}
+			tasks[ev.TaskID] = &taskReplay{id: ev.TaskID, place: p.Place, results: map[string][]toolResult{}}
+			keys[ev.TaskID] = replayKey(p.Parent, p.Stage, p.Agent, p.Prompt)
+			order = append(order, ev.TaskID)
 		case core.EvModelStarted:
 			var h struct {
 				Request *model.ChatRequest `json:"request"`
 			}
 			if err := json.Unmarshal(ev.HiddenPayload, &h); err != nil || h.Request == nil {
-				return nil, nil, nil, fmt.Errorf("%w: model call %s has no stored request", ErrNotRecorded, ev.StepID)
+				return nil, fmt.Errorf("%w: model call %s has no stored request", ErrNotRecorded, ev.StepID)
 			}
-			var about struct{ Agent string }
-			if err := json.Unmarshal(ev.Payload, &about); err != nil {
-				return nil, nil, nil, fmt.Errorf("model call %s: %w", ev.StepID, err)
+			var p struct{ Purpose string }
+			if err := json.Unmarshal(ev.Payload, &p); err != nil {
+				return nil, fmt.Errorf("model call %s: %w", ev.StepID, err)
 			}
-			requests[ev.StepID] = request{about.Agent, *h.Request}
+			t := tasks[ev.TaskID]
+			if t == nil {
+				return nil, fmt.Errorf("%w: model call %s belongs to no task", ErrNotRecorded, ev.StepID)
+			}
+			calls[ev.StepID] = call{t, *h.Request, p.Purpose == ""}
+			if p.Purpose == "" {
+				open[ev.TaskID] = ev.StepID
+			}
 		case core.EvModelCompleted:
 			var h struct {
 				Response *model.ChatResponse `json:"response"`
 			}
 			if err := json.Unmarshal(ev.HiddenPayload, &h); err != nil || h.Response == nil {
-				return nil, nil, nil, fmt.Errorf("%w: model call %s has no stored response", ErrNotRecorded, ev.StepID)
+				return nil, fmt.Errorf("%w: model call %s has no stored response", ErrNotRecorded, ev.StepID)
 			}
-			asked := requests[ev.StepID]
-			words.answered[conversationKey(asked.agent, asked.Messages)]++
-			exchanges[asked.agent] = append(exchanges[asked.agent], model.Exchange{Request: asked.ChatRequest, Response: *h.Response})
+			c, known := calls[ev.StepID]
+			if !known {
+				return nil, fmt.Errorf("%w: model call %s has no stored request", ErrNotRecorded, ev.StepID)
+			}
+			c.task.exchanges = append(c.task.exchanges, model.Exchange{Request: c.request, Response: *h.Response})
+			if c.turn {
+				c.task.asked = append(c.task.asked, c.request.Messages)
+				delete(open, ev.TaskID)
+			}
 		case core.EvToolScheduled:
 			var p struct {
 				Tool  string          `json:"tool"`
 				Input json.RawMessage `json:"input"`
 			}
 			if err := json.Unmarshal(ev.Payload, &p); err != nil {
-				return nil, nil, nil, fmt.Errorf("tool call %s: %w", ev.StepID, err)
+				return nil, fmt.Errorf("tool call %s: %w", ev.StepID, err)
 			}
-			inputs[ev.StepID] = toolKey(p.Tool, p.Input)
+			toolCalls = append(toolCalls, toolCall{ev.StepID, ev.TaskID, toolKey(p.Tool, p.Input)})
 		case core.EvToolCompleted:
-			r, err := parseToolResult(ev.Payload)
+			got, err := parseToolResult(ev.Payload)
 			if err != nil {
-				return nil, nil, nil, fmt.Errorf("tool call %s: %w", ev.StepID, err)
+				return nil, fmt.Errorf("tool call %s: %w", ev.StepID, err)
 			}
-			// A call that was cut off and ran again has a second result, which is the one the model saw.
-			if _, again := results[ev.StepID]; !again {
-				steps = append(steps, ev.StepID)
-			}
-			results[ev.StepID] = r
+			results[ev.StepID] = got // a call that was cut off and ran again has a second result, which is the one the model saw
 		}
 	}
-	tools := &toolReplay{results: map[string][]toolResult{}}
-	for _, step := range steps {
-		if key, ok := inputs[step]; ok {
-			tools.results[key] = append(tools.results[key], results[step])
+	for _, c := range toolCalls {
+		if got, ok := results[c.step]; ok && tasks[c.task] != nil {
+			t := tasks[c.task]
+			t.results[c.key] = append(t.results[c.key], got)
 		}
 	}
-	models := map[string]*model.Replayer{}
-	for agent, recorded := range exchanges {
+	for _, id := range order {
+		t := tasks[id]
+		if step, cutOff := open[id]; cutOff { // the task never got an answer to its last turn, and the copy asks it to say so
+			t.asked = append(t.asked, calls[step].request.Messages)
+		}
 		var err error
-		if models[agent], err = model.NewReplayer(recorded); err != nil {
-			return nil, nil, nil, err
+		if t.models, err = model.NewReplayer(t.exchanges); err != nil {
+			return nil, err
+		}
+		if id != "" && len(t.exchanges) > 0 {
+			r.unread[keys[id]] = append(r.unread[keys[id]], t)
 		}
 	}
-	return models, tools, words, nil
+	return r, nil
 }
 
-// toolReplay answers tool calls with recorded results, in recorded order per
-// tool and input.
-type toolReplay struct {
-	mu      sync.Mutex
-	results map[string][]toolResult
+// follow has a new task of the copy get what the next task of the original with the same work got.
+func (r *replay) follow(id core.TaskID, spec taskSpec) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	parent := spec.parent
+	if p := r.following[parent]; p != nil {
+		parent = p.id
+	}
+	key := replayKey(parent, spec.stage, spec.agent.Name, spec.prompt)
+	for i, t := range r.unread[key] {
+		if t.place == spec.place || t.place == "" { // recorded before tasks had a place
+			r.unread[key], r.following[id] = slices.Delete(r.unread[key], i, i+1), t
+			return
+		}
+	}
+}
+
+func (r *replay) chat(ctx context.Context, task core.TaskID, purpose string, req model.ChatRequest) (model.ChatResponse, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	t := r.following[task]
+	if t == nil {
+		return model.ChatResponse{}, fmt.Errorf("%w: the original has no such task as %s", model.ErrNoFixture, task)
+	}
+	resp, err := t.models.Chat(ctx, req)
+	if err == nil && purpose == "" {
+		t.asked = t.asked[1:]
+	}
+	return resp, err
+}
+
+// hear returns what the agent of a task, whose conversation is messages, heard
+// before its next turn: the user turns which that turn's request has at its end
+// and messages has not. A summary of earlier rounds never holds them.
+func (r *replay) hear(task core.TaskID, messages []model.Message) []model.Message {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	t := r.following[task]
+	if t == nil || len(t.asked) == 0 {
+		return nil
+	}
+	lastTurns := func(m []model.Message) []model.Message {
+		for i, turn := range slices.Backward(m) {
+			if turn.Role != model.RoleUser {
+				return m[i+1:]
+			}
+		}
+		return m
+	}
+	next, has := lastTurns(withoutAnswerNow(t.asked[0])), len(lastTurns(messages))
+	return next[min(has, len(next)):]
 }
 
 func toolKey(name string, input json.RawMessage) string {
@@ -171,33 +273,33 @@ func toolKey(name string, input json.RawMessage) string {
 	return name + "\x00" + b.String()
 }
 
-func (t *toolReplay) Execute(_ context.Context, c tool.Call) (tool.Result, error) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	key := toolKey(c.Tool.Name, c.Input)
-	q := t.results[key]
-	if len(q) == 0 {
+// Execute answers a tool call with the next result its task recorded for the same tool and input.
+func (r *replay) Execute(_ context.Context, c tool.Call) (tool.Result, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	key, t := toolKey(c.Tool.Name, c.Input), r.following[c.TaskID]
+	if t == nil || len(t.results[key]) == 0 {
 		return tool.Result{}, fmt.Errorf("%w: no recorded result for tool %s with input %s", ErrNotRecorded, c.Tool.Name, c.Input)
 	}
-	t.results[key] = q[1:]
-	r := q[0]
+	got := t.results[key][0]
+	t.results[key] = t.results[key][1:]
 	switch {
-	case r.fatal == "budget_exceeded":
-		return tool.Result{}, fmt.Errorf("%w: %s", core.ErrBudgetExceeded, r.err)
-	case r.fatal == "loop_detected", r.fatal == "paused":
-		return tool.Result{}, fmt.Errorf("%w: %s", errLoopDetected, r.err)
-	case r.err != "":
-		return tool.Result{}, errors.New(r.err)
+	case got.fatal == "budget_exceeded":
+		return tool.Result{}, fmt.Errorf("%w: %s", core.ErrBudgetExceeded, got.err)
+	case got.fatal == "loop_detected", got.fatal == "paused":
+		return tool.Result{}, fmt.Errorf("%w: %s", errLoopDetected, got.err)
+	case got.err != "":
+		return tool.Result{}, errors.New(got.err)
 	}
-	return tool.Result{Output: json.RawMessage(r.output), CostUnits: r.cost}, nil
+	return tool.Result{Output: json.RawMessage(got.output), CostUnits: got.cost}, nil
 }
 
 // replayOrchestrator is a copy of o whose agents and tools answer from records.
-func (o *Orchestrator) replayOrchestrator(models map[string]*model.Replayer, tools tool.Executor) (*Orchestrator, error) {
+func (o *Orchestrator) replayOrchestrator(recorded *replay) (*Orchestrator, error) {
 	replay := func(src *tool.Registry) (*tool.Registry, error) {
 		reg := tool.NewRegistry()
 		for _, def := range src.List() {
-			if err := reg.Register(def, tools); err != nil {
+			if err := reg.Register(def, recorded); err != nil {
 				return nil, err
 			}
 		}
@@ -213,7 +315,7 @@ func (o *Orchestrator) replayOrchestrator(models map[string]*model.Replayer, too
 			return nil, err
 		}
 	}
-	p, err := model.NewReplayer(nil) // says what models can do; chat takes the agent's own from models
+	p, err := model.NewReplayer(nil) // says what models can do
 	if err != nil {
 		return nil, err
 	}
@@ -223,7 +325,7 @@ func (o *Orchestrator) replayOrchestrator(models map[string]*model.Replayer, too
 		agents = append(agents, a)
 	}
 	c := NewOrchestrator(o.Store, reg, agents)
-	c.Provider, c.Model, c.replayModels, c.replayTools = p, o.Model, models, tools
+	c.Provider, c.Model, c.replay = p, o.Model, recorded
 	c.Owner, c.Lease = o.Owner+"/replay/"+core.NewID(), o.Lease
 	c.Workflows, c.MaxLimits, c.MaxHistoryMessages, c.Concurrency, c.Compaction = o.Workflows, o.MaxLimits, o.MaxHistoryMessages, o.Concurrency, o.Compaction
 	c.Policy, c.TenantPolicies, c.TenantTools, c.skipApprovals = o.Policy, o.TenantPolicies, tenantTools, true

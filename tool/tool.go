@@ -23,6 +23,7 @@ type Call struct {
 	RunID          core.RunID
 	TaskID         core.TaskID
 	StepID         core.StepID
+	ID             string // the model's name for the call among those of its reply
 	Tool           core.ToolDefinition
 	Input          json.RawMessage
 	IdempotencyKey string

@@ -1,19 +1,23 @@
 package runtime_test
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
 	"slices"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/nvcnvn/agent-loop/core"
 	"github.com/nvcnvn/agent-loop/model"
 	"github.com/nvcnvn/agent-loop/runtime"
 	"github.com/nvcnvn/agent-loop/store"
+	"github.com/nvcnvn/agent-loop/tool"
 )
 
 // runToReExecute runs one agent that sees session history, calls a tool,
@@ -142,4 +146,141 @@ func TestReExecuteTellsAgentsWithTheSamePromptApart(t *testing.T) {
 			t.Fatalf("%q %v, want %q", again.Outputs["s"], err, res.Outputs["s"])
 		}
 	}
+}
+
+func TestReExecuteTellsTwinsApart(t *testing.T) {
+	ctx, cancel := waitCtx()
+	defer cancel()
+	twins := prompted("write")
+	twins.Stages[0].Kind = runtime.StageParallel
+	twins.Stages[0].Agents = []runtime.AgentStep{{Name: "kid", Prompt: "write"}, {Name: "kid", Prompt: "write"}}
+	for name, w := range map[string]runtime.Workflow{"in a stage": twins, "delegated": prompted("go")} {
+		t.Run(name, func(t *testing.T) {
+			for range 30 {
+				s := store.NewMemStore()
+				o := oneAgent(t, s, "o", func(req model.ChatRequest) model.ChatResponse {
+					if done := toolAnswers(req); len(done) > 0 {
+						return answer(done[0].Content + done[1].Content)
+					}
+					return callTools(`delegate {"agent":"kid","task":"write"}`, `delegate {"agent":"kid","task":"write"}`)
+				}, newEffects())
+				lead := o.Agents["a"]
+				lead.Children = []string{"kid"}
+				o.Agents["a"] = lead
+				o.Tools = tool.NewRegistry()
+				var looked atomic.Int32
+				o.Tools.Register(core.ToolDefinition{ID: "look", Name: "look", SideEffect: core.SideReadExternal}, tool.ExecutorFunc(func(context.Context, tool.Call) (tool.Result, error) {
+					return tool.Result{Output: json.RawMessage(strconv.Itoa(int(looked.Add(1))))}, nil
+				}))
+				o.Agents["kid"] = runtime.Agent{Name: "kid", Model: "m", MaxToolLoops: 1, Tools: []string{"look"}, Provider: replyFunc(func(req model.ChatRequest) model.ChatResponse {
+					if done := toolAnswers(req); len(done) > 0 {
+						return answer("saw " + done[0].Content)
+					}
+					return callTools("look {}")
+				})}
+				run, err := o.StartRun(ctx, runtime.StartRunInput{SessionID: newSession(t, s), Workflow: w, Limits: core.Limits{MaxConcurrent: 2}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				reExecutedAlike(ctx, t, o, run)
+			}
+		})
+	}
+}
+
+// failsAt is a model whose calls with the given numbers, from 1, fail.
+type failsAt struct {
+	replyFunc
+	calls *int
+	at    []int
+}
+
+func (f failsAt) Chat(ctx context.Context, req model.ChatRequest) (model.ChatResponse, error) {
+	if *f.calls++; slices.Contains(f.at, *f.calls) {
+		return model.ChatResponse{}, errors.New("no connection")
+	}
+	return f.replyFunc.Chat(ctx, req)
+}
+
+func TestReExecuteARunThatNeededMoreAttemptsThanItHas(t *testing.T) {
+	ctx, cancel := waitCtx()
+	defer cancel()
+	s := store.NewMemStore()
+	o := oneAgent(t, s, "o", nil, newEffects())
+	o.Agents["a"] = runtime.Agent{Name: "a", Model: "m", MaxToolLoops: 1, Provider: failsAt{replyFunc(func(model.ChatRequest) model.ChatResponse { return answer("at last") }), new(int), []int{1, 2, 3}}}
+	w := prompted("do")
+	w.Stages[0].Retry = runtime.RetryPolicy{MaxAttempts: 2}
+	run, err := o.StartRun(ctx, runtime.StartRunInput{SessionID: newSession(t, s), Workflow: w})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res, _ := o.Wait(ctx, core.DefaultTenant, run); res.Status != core.RunFailed {
+		t.Fatalf("%+v", res)
+	}
+	if err := o.Resume(ctx, core.DefaultTenant, run, core.DefaultPrincipal, core.Limits{}); err != nil {
+		t.Fatal(err)
+	}
+	reExecutedAlike(ctx, t, o, run)
+}
+
+func TestReExecutionStopsWhereTheOriginalGotNoReply(t *testing.T) {
+	ctx, cancel := waitCtx()
+	defer cancel()
+	s := store.NewMemStore()
+	sid := newSession(t, s)
+	o := oneAgent(t, s, "o", nil, newEffects())
+	o.Agents["a"] = runtime.Agent{Name: "a", Model: "m", MaxToolLoops: 1, Provider: failsAt{replyFunc(func(model.ChatRequest) model.ChatResponse {
+		_, _ = o.PostMessage(ctx, wrote(sid, "in blue"))
+		return answer("plain")
+	}), new(int), []int{2}}}
+	run, err := o.StartRun(ctx, runtime.StartRunInput{SessionID: sid, Workflow: prompted("write")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res, _ := o.Wait(ctx, core.DefaultTenant, run); res.Status != core.RunFailed {
+		t.Fatalf("%+v", res)
+	}
+	if again, err := o.ReExecute(ctx, core.DefaultTenant, run, core.DefaultPrincipal); again.Status != core.RunFailed || !strings.Contains(again.FailureReason, model.ErrNoFixture.Error()) {
+		t.Fatalf("%+v %v", again, err)
+	}
+}
+
+func TestReExecuteARunOutOfToolLoops(t *testing.T) {
+	ctx, cancel := waitCtx()
+	defer cancel()
+	s := store.NewMemStore()
+	o := oneAgent(t, s, "o", func(req model.ChatRequest) model.ChatResponse {
+		if len(req.Tools) == 0 {
+			return answer("what I have")
+		}
+		return callTools(fmt.Sprintf(`lookup {"q":%d}`, len(req.Messages)))
+	}, newEffects())
+	run, err := o.StartRun(ctx, runtime.StartRunInput{SessionID: newSession(t, s), Workflow: prompted("find")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reExecutedAlike(ctx, t, o, run)
+}
+
+// withoutPlaces is a store whose runs were recorded before tasks had a place.
+type withoutPlaces struct{ store.Store }
+
+func (s withoutPlaces) ListRunEvents(ctx context.Context, tenant core.TenantID, run core.RunID, after int64, limit int, types ...string) ([]core.Event, error) {
+	events, err := s.Store.ListRunEvents(ctx, tenant, run, after, limit, types...)
+	for i := range events {
+		events[i].Payload = bytes.ReplaceAll(events[i].Payload, []byte(`"place"`), []byte(`"was"`))
+	}
+	return events, err
+}
+
+func TestReExecuteARunRecordedBeforeTasksHadAPlace(t *testing.T) {
+	ctx, cancel := waitCtx()
+	defer cancel()
+	s := withoutPlaces{store.NewMemStore()}
+	o := oneAgent(t, s, "o", func(model.ChatRequest) model.ChatResponse { return answer("done") }, newEffects())
+	run, err := o.StartRun(ctx, runtime.StartRunInput{SessionID: newSession(t, s), Workflow: prompted("do")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reExecutedAlike(ctx, t, o, run)
 }

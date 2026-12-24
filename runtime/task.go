@@ -8,18 +8,18 @@ import (
 	"fmt"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/santhosh-tekuri/jsonschema/v6"
-	"go.opentelemetry.io/otel/attribute"
 
 	"github.com/nvcnvn/agent-loop/core"
 	"github.com/nvcnvn/agent-loop/model"
 	"github.com/nvcnvn/agent-loop/policy"
 	"github.com/nvcnvn/agent-loop/store"
 	"github.com/nvcnvn/agent-loop/tool"
+	"github.com/santhosh-tekuri/jsonschema/v6"
+	"go.opentelemetry.io/otel/attribute"
 )
 
 func (o *Orchestrator) runParallelStage(ctx context.Context, runID core.RunID, in StartRunInput, p *plan, i int, vars map[string]string, feedback string) (string, error) {
@@ -42,7 +42,7 @@ func (o *Orchestrator) runParallelStage(ctx context.Context, runID core.RunID, i
 	results := make(chan result, len(stage.Agents))
 	sem := make(chan struct{}, in.Limits.MaxConcurrent)
 	var wg sync.WaitGroup
-	for j, step := range stage.Agents {
+	for j := range stage.Agents {
 		clock.enter()
 		wg.Go(func() {
 			defer clock.leave()
@@ -57,7 +57,7 @@ func (o *Orchestrator) runParallelStage(ctx context.Context, runID core.RunID, i
 				return
 			}
 			defer func() { <-sem }()
-			out, err := o.runAgentStep(gctx, runID, in, p, i, step, prompts[j], true)
+			out, err := o.runAgentStep(gctx, runID, in, p, i, j, prompts[j], true)
 			results <- result{idx: j, out: out, err: err}
 		})
 	}
@@ -125,6 +125,7 @@ type taskSpec struct {
 	parent    core.TaskID
 	step      core.StepID      // the parent's delegate call; empty for a stage task
 	spawnedBy core.PrincipalID // the delegating agent; empty for a stage task
+	place     string           // which agent of the stage, or which call of the parent's reply, it is; tells equal tasks apart
 	depth     int
 	retry     RetryPolicy
 	schema    *jsonschema.Schema
@@ -139,14 +140,15 @@ func (spec taskSpec) key() string {
 	return taskKey(spec.stage, spec.agent.Name, spec.prompt)
 }
 
-// runAgentStep runs a stage's agent step; reserved means the caller has
+// runAgentStep runs agent step j of stage i; reserved means the caller has
 // already reserved the sub-agent budget for its first attempt.
-func (o *Orchestrator) runAgentStep(ctx context.Context, runID core.RunID, in StartRunInput, p *plan, i int, step AgentStep, prompt string, reserved bool) (string, error) {
+func (o *Orchestrator) runAgentStep(ctx context.Context, runID core.RunID, in StartRunInput, p *plan, i, j int, prompt string, reserved bool) (string, error) {
+	stage := p.stages[i]
+	step := stage.Agents[j]
 	agent, ok := in.agents[step.Name]
 	if !ok {
 		return "", fmt.Errorf("unknown agent: %s", step.Name)
 	}
-	stage := p.stages[i]
 	var images []model.Image
 	for _, name := range step.Images {
 		images = append(images, in.Images[name])
@@ -156,6 +158,7 @@ func (o *Orchestrator) runAgentStep(ctx context.Context, runID core.RunID, in St
 		agent:     agent,
 		prompt:    prompt,
 		images:    images,
+		place:     strconv.Itoa(j),
 		retry:     stage.Retry,
 		schema:    p.output[i],
 		rawSchema: stage.OutputSchema,
@@ -257,11 +260,14 @@ func (o *Orchestrator) attemptTask(ctx context.Context, runID core.RunID, in Sta
 	} else {
 		ev = in.scope(runID, task.ID).event(core.EvTaskSpawned, core.VisibilityInternal, map[string]any{
 			"agent": spec.agent.Name, "stage": spec.stage, "prompt": spec.prompt,
-			"parent_task_id": spec.parent, "depth": spec.depth, "attempt": attempt,
+			"parent_task_id": spec.parent, "place": spec.place, "depth": spec.depth, "attempt": attempt,
 		})
 		ev.ActorID, ev.ParentEventID = cmp.Or(spec.spawnedBy, core.SystemPrincipal), o.spawnedEvent(runID, spec.parent)
 	}
 	taskID := task.ID
+	if o.replay != nil {
+		o.replay.follow(task.ID, spec)
+	}
 	o.setTaskActor(runID, taskID, core.AgentPrincipal(spec.agent.Name))
 	if err := o.commit(ctx, store.Change{RunID: runID, Tasks: []store.Task{task}, Events: []core.Event{ev}}); err != nil {
 		return "", taskID, err
@@ -360,8 +366,8 @@ func (o *Orchestrator) agentLoop(ctx context.Context, runID core.RunID, in Start
 	if agent.AskHuman {
 		toolSpecs = append(toolSpecs, askHumanSpec)
 		builtins[askHumanTool] = o.askHuman(in, runID, taskID)
-		if o.replayTools != nil {
-			builtins[askHumanTool] = o.replayTools
+		if o.replay != nil {
+			builtins[askHumanTool] = o.replay
 		}
 	}
 	hasChild := slices.ContainsFunc(agent.Children, func(c string) bool { _, ok := in.agents[c]; return ok })
@@ -387,7 +393,7 @@ func (o *Orchestrator) agentLoop(ctx context.Context, runID core.RunID, in Start
 				}
 			}
 			out, err := o.runTask(ctx, runID, in, taskSpec{
-				stage: spec.stage, agent: child, prompt: req.Task, parent: taskID, step: call.StepID, spawnedBy: core.AgentPrincipal(agent.Name), depth: spec.depth + 1,
+				stage: spec.stage, agent: child, prompt: req.Task, parent: taskID, step: call.StepID, place: call.ID, spawnedBy: core.AgentPrincipal(agent.Name), depth: spec.depth + 1,
 			}, false)
 			if err != nil {
 				return tool.Result{}, err
@@ -410,10 +416,9 @@ func (o *Orchestrator) agentLoop(ctx context.Context, runID core.RunID, in Start
 	}
 
 	// hear adds what people wrote to the run meanwhile, after which the agent has all its tool loops again.
-	said := heard{through: read}
 	hear := func() (bool, error) {
-		h, err := o.hear(ctx, at, agent.Name, messages, heard{through: said.through, next: said.next})
-		if said = h; err != nil || len(h.turns) == 0 {
+		h, err := o.hear(ctx, at, messages, read)
+		if err != nil || len(h.turns) == 0 {
 			return false, err
 		}
 		messages, read, loops = append(withoutAnswerNow(messages), h.turns...), h.through, 0

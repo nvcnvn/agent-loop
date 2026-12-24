@@ -49,7 +49,6 @@ type StartRunInput struct {
 
 	history []model.Message
 	parent  core.RunID
-	heard   []core.Event     // what people wrote to the run this one re-executes
 	agents  map[string]Agent // the agents the run's tenant may use
 	prior   *progress        // what earlier executions of the run stored; nil for a new run
 	ran     time.Duration    // of MaxRuntime, by earlier executions
@@ -144,12 +143,8 @@ type Orchestrator struct {
 	stopRuns context.CancelCauseFunc
 	sems     policy.Semaphores
 	deltas   deltaHub
-	// replayTools answers built-in questions during re-execution.
-	replayTools tool.Executor
-	// replayModels answers each agent's model calls during re-execution.
-	replayModels map[string]*model.Replayer
-	// replayWords answers what people wrote to the run during re-execution.
-	replayWords *wordsReplay
+	// replay is what a re-execution follows.
+	replay *replay
 	// skipApprovals runs tool calls and passes the cost threshold without
 	// approval, for re-execution, whose recorded results already reflect each decision.
 	skipApprovals bool
@@ -353,11 +348,6 @@ func (o *Orchestrator) createRun(ctx context.Context, in StartRunInput, change s
 	completeEvent(&queued)
 	change.TenantID, change.RunID, change.Create, change.WhenIdle = in.TenantID, run.ID, &run, in.OnActive == OnActiveReject
 	change.Events = append(change.Events, queued)
-	for _, ev := range in.heard {
-		said := in.scope(run.ID, "").event(ev.Type, ev.Visibility, nil)
-		said.ActorID, said.Payload = ev.ActorID, ev.Payload
-		change.Events = append(change.Events, said)
-	}
 	for i := range change.Messages {
 		change.Messages[i].For = run.ID
 	}
@@ -367,7 +357,7 @@ func (o *Orchestrator) createRun(ctx context.Context, in StartRunInput, change s
 			Kind: inputImageKind, Name: name, MimeType: img.MimeType, Content: img.Data,
 		})
 	}
-	if o.replayTools != nil {
+	if o.replay != nil {
 		return run.ID, nil, o.executeHere(ctx, change, in)
 	}
 	events, err := o.enqueue(ctx, change)

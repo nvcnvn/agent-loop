@@ -143,7 +143,7 @@ func (o *Orchestrator) executeClaimed(ctx context.Context, claim store.Claim, st
 // got room for one, and returns a channel that is closed when it is done.
 func (o *Orchestrator) claimMore() <-chan struct{} {
 	done := make(chan struct{})
-	if o.replayTools != nil {
+	if o.replay != nil {
 		close(done)
 		return done
 	}

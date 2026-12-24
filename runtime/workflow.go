@@ -522,8 +522,8 @@ func (o *Orchestrator) runStage(ctx context.Context, runID core.RunID, in StartR
 	if stage.Kind == StageParallel {
 		out, err = o.runParallelStage(sctx, runID, in, p, i, vars, feedback)
 	} else {
-		for _, step := range stage.Agents {
-			out, err = o.runAgentStep(sctx, runID, in, p, i, step, render(step.Prompt, in.Input, vars, feedback), false)
+		for j, step := range stage.Agents {
+			out, err = o.runAgentStep(sctx, runID, in, p, i, j, render(step.Prompt, in.Input, vars, feedback), false)
 			if err != nil {
 				break
 			}

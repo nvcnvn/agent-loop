@@ -584,3 +584,34 @@ func TestReExecutionOfAReExecutionHearsTheMessages(t *testing.T) {
 		run = again.RunID
 	}
 }
+
+func TestReExecutionOfAMessageThatMadeTheTaskTooLong(t *testing.T) {
+	ctx, cancel := waitCtx()
+	defer cancel()
+	s := store.NewMemStore()
+	sid := newSession(t, s)
+	var o *runtime.Orchestrator
+	long := strings.Repeat("in blue ", 100)
+	o = oneAgent(t, s, "o", func(req model.ChatRequest) model.ChatResponse {
+		switch told := turns(req); {
+		case strings.Contains(told, long):
+			return answer("blue text")
+		case len(toolAnswers(req)) < 2:
+			return callTools("lookup {}")
+		}
+		if _, err := o.PostMessage(ctx, wrote(sid, long)); err != nil {
+			t.Error(err)
+		}
+		return answer("plain")
+	}, newEffects())
+	summaries := 0
+	summarizes(o, replyFunc(func(model.ChatRequest) model.ChatResponse { summaries++; return answer("looked twice") }), runtime.Compaction{TaskMaxTokens: 100})
+	run, err := o.StartRun(ctx, runtime.StartRunInput{SessionID: sid, Workflow: prompted("write")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res, err := o.Wait(ctx, core.DefaultTenant, run); err != nil || res.Outputs["s"] != "blue text" || summaries != 1 {
+		t.Fatalf("%+v after %d summaries: %v", res, summaries, err)
+	}
+	reExecutedAlike(ctx, t, o, run)
+}

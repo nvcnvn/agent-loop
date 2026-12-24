@@ -221,6 +221,7 @@ func (o *Orchestrator) planToolCall(at scope, tc model.ToolCall, started bool, a
 		RunID:          at.run,
 		TaskID:         at.task,
 		StepID:         at.step,
+		ID:             tc.ID,
 		Tool:           core.ToolDefinition{Name: tc.Name},
 		Input:          tc.Input,
 		IdempotencyKey: string(at.step),
